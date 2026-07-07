@@ -49,7 +49,7 @@ const ADVERTISERS = [
 const TODAY = new Date(2026, 6, 5); // 2026-07-05
 const SAMPLE_HISTORY_DAYS = 60;
 
-const TEAM_MEMBERS = ["이민경", "김재연", "강희진", "황성인", "이지훈", "박용진", "황동수"];
+const TEAM_MEMBERS = ["김재연", "강희진", "황성인", "이지훈", "박용진", "황동수"];
 const DEFAULT_ADMIN_PASSWORD = "admin1234"; // 관리자 초기 비밀번호 — 첫 로그인 후 꼭 변경하세요
 
 function won(n) { return "₩" + Math.round(n || 0).toLocaleString("ko-KR"); }
@@ -444,6 +444,10 @@ export default function NaverAdsDashboard() {
   const [newAccountCustomerId, setNewAccountCustomerId] = useState("");
   const [newAccountName, setNewAccountName] = useState("");
   const [newPasswordDrafts, setNewPasswordDrafts] = useState({});
+  const [adminNewCustomerId, setAdminNewCustomerId] = useState("");
+  const [adminNewName, setAdminNewName] = useState("");
+  const [adminNewOwner, setAdminNewOwner] = useState(TEAM_MEMBERS[0]);
+  const [accountsJsonCopied, setAccountsJsonCopied] = useState(false);
   const fileInputRef = useRef(null);
   const purchaseInputRef = useRef(null);
   const purchaseUploadTargetRef = useRef(null);
@@ -937,6 +941,25 @@ export default function NaverAdsDashboard() {
               ))}
             </div>
 
+            <div style={{ fontSize: 12.5, color: COLORS.textMuted, marginBottom: 6 }}>계정 추가 (담당자 바로 지정)</div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>
+              <input value={adminNewCustomerId} onChange={(e) => setAdminNewCustomerId(e.target.value)} placeholder="CUSTOMER_ID"
+                style={{ border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "8px 12px", fontSize: 13.5, width: 140 }} />
+              <input value={adminNewName} onChange={(e) => setAdminNewName(e.target.value)} placeholder="광고주명"
+                style={{ border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "8px 12px", fontSize: 13.5, width: 160 }} />
+              <select value={adminNewOwner} onChange={(e) => setAdminNewOwner(e.target.value)}
+                style={{ border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "8px 12px", fontSize: 13.5 }}>
+                {TEAM_MEMBERS.map((n) => <option key={n} value={n}>{n}</option>)}
+              </select>
+              <button onClick={() => {
+                if (!adminNewCustomerId.trim() || !adminNewName.trim()) return;
+                addRegistryEntry(adminNewCustomerId, adminNewName, adminNewOwner);
+                setAdminNewCustomerId(""); setAdminNewName("");
+              }} style={{
+                background: COLORS.textPrimary, color: "#fff", border: "none", borderRadius: 8, padding: "8px 16px", fontSize: 13.5, fontWeight: 600, cursor: "pointer",
+              }}>추가</button>
+            </div>
+
             <div style={{ fontSize: 12.5, color: COLORS.textMuted, marginBottom: 6 }}>등록된 계정 · 담당자 배정 ({teamRegistry.length}건)</div>
             <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
               {teamRegistry.map((r, i) => (
@@ -955,11 +978,12 @@ export default function NaverAdsDashboard() {
             <button onClick={() => {
               const json = JSON.stringify(teamRegistry.map((r) => ({ customerId: Number(r.customerId) || r.customerId, name: r.name })), null, 2);
               if (navigator.clipboard) navigator.clipboard.writeText(json).catch(() => {});
-              alert("accounts.json 내용이 복사되었습니다. index.js와 같은 폴더의 accounts.json에 붙여넣어 주세요.");
+              setAccountsJsonCopied(true);
+              setTimeout(() => setAccountsJsonCopied(false), 2000);
             }} style={{
               display: "flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 600,
-              background: COLORS.textPrimary, color: "#fff", border: "none", borderRadius: 8, padding: "8px 14px", cursor: "pointer",
-            }}><Copy size={14} /> accounts.json 복사하기</button>
+              background: accountsJsonCopied ? COLORS.safe : COLORS.textPrimary, color: "#fff", border: "none", borderRadius: 8, padding: "8px 14px", cursor: "pointer",
+            }}>{accountsJsonCopied ? <><Check size={14} /> 복사됨! accounts.json에 붙여넣으세요</> : <><Copy size={14} /> accounts.json 복사하기</>}</button>
           </div>
         )}
 

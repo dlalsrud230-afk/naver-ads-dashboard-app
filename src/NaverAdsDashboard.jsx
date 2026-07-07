@@ -297,6 +297,102 @@ function buildRealDaily(raw) {
   });
 }
 
+function adHeadline(ad) {
+  if (!ad) return "(소재 정보 없음)";
+  const a = ad.ad || {};
+  return a.headline || a.description1 || a.description || a.pcMobileDescription || `소재 ${ad.nccAdId || ""}`;
+}
+
+function daysSince(regTm) {
+  if (!regTm) return null;
+  const d = new Date(regTm);
+  if (isNaN(d.getTime())) return null;
+  return Math.max(0, Math.round((Date.now() - d.getTime()) / (1000 * 60 * 60 * 24)));
+}
+
+// ---------- 실데이터: 캠페인>그룹>키워드/소재 구조에서 진단 이슈 생성 ----------
+function buildRealDiagnostics(structure) {
+  const issues = [];
+  let seq = 0;
+  if (!structure) return issues;
+
+  structure.forEach((camp) => {
+    (camp.groups || []).forEach((grp) => {
+      const keywords = (grp.keywords || []).filter((k) => k.stats);
+      const groupCost = keywords.reduce((s, k) => s + (k.stats.salesAmt || 0), 0) || 1;
+
+      keywords.forEach((kw) => {
+        const s = kw.stats;
+        const impressions = s.impCnt || 0;
+        const clicks = s.clkCnt || 0;
+        const cost = s.salesAmt || 0;
+        const conversions = s.ccnt || 0;
+        const ctr = impressions > 0 ? clicks / impressions : 0;
+
+        if (clicks >= 15 && conversions === 0 && cost >= 30000) {
+          issues.push({
+            id: `R${seq++}`, level: "danger", scope: "키워드",
+            path: `${camp.name} > ${grp.name} > "${kw.keyword}"`,
+            issue: `클릭 ${clicks}회 발생, 전환 0건 · 누적 ${won(cost)} 소진`,
+            action: `입찰가 20~30% 인하 또는 일시중지 검토. 검색어 리포트에서 실유입 검색어 확인 권장`,
+          });
+        }
+        if (impressions >= 400 && ctr < 0.01) {
+          issues.push({
+            id: `R${seq++}`, level: "warn", scope: "키워드",
+            path: `${camp.name} > ${grp.name} > "${kw.keyword}"`,
+            issue: `노출 ${impressions.toLocaleString()}회 대비 클릭률 ${pct(ctr)}로 저조`,
+            action: `소재 문구와 키워드 연관성 점검 또는 입찰가 조정 권장`,
+          });
+        }
+      });
+
+      const topKw = [...keywords].sort((a, b) => (b.stats.salesAmt || 0) - (a.stats.salesAmt || 0))[0];
+      if (keywords.length >= 3 && topKw && (topKw.stats.salesAmt || 0) / groupCost > 0.6) {
+        issues.push({
+          id: `R${seq++}`, level: "warn", scope: "그룹",
+          path: `${camp.name} > ${grp.name}`,
+          issue: `"${topKw.keyword}" 키워드 1개가 그룹 비용의 ${pct((topKw.stats.salesAmt || 0) / groupCost)} 차지`,
+          action: `해당 키워드를 별도 그룹으로 분리해 입찰가를 독립적으로 관리 권장`,
+        });
+      }
+
+      const ads = (grp.ads || []).filter((a) => a.stats);
+      const totalAdImpr = ads.reduce((s, a) => s + (a.stats.impCnt || 0), 0) || 1;
+      const avgCtr = ads.length > 0
+        ? ads.reduce((s, a) => s + ((a.stats.impCnt || 0) > 0 ? (a.stats.clkCnt || 0) / a.stats.impCnt : 0), 0) / ads.length
+        : 0;
+
+      ads.forEach((ad) => {
+        const impr = ad.stats.impCnt || 0;
+        const clicks = ad.stats.clkCnt || 0;
+        const ctr = impr > 0 ? clicks / impr : 0;
+        const share = impr / totalAdImpr;
+        const running = daysSince(ad.regTm);
+
+        if (running != null && running > 25 && share > 0.7) {
+          issues.push({
+            id: `R${seq++}`, level: "warn", scope: "소재",
+            path: `${camp.name} > ${grp.name} > 소재 "${adHeadline(ad)}"`,
+            issue: `${running}일간 동일 소재가 노출의 ${pct(share)} 차지 · 소재 피로도 우려`,
+            action: `신규 소재 1~2개 추가 등록 후 A/B 테스트 진행 권장`,
+          });
+        }
+        if (ads.length > 1 && avgCtr > 0 && ctr < avgCtr * 0.5) {
+          issues.push({
+            id: `R${seq++}`, level: "danger", scope: "소재",
+            path: `${camp.name} > ${grp.name} > 소재 "${adHeadline(ad)}"`,
+            issue: `그룹 평균 CTR 대비 소재 CTR이 ${pct(ctr)}로 크게 낮음`,
+            action: `문구 교체(혜택/가격/CTA 강조) 또는 해당 소재 노출 중지 권장`,
+          });
+        }
+      });
+    });
+  });
+
+  return issues.sort((a, b) => (a.level === b.level ? 0 : a.level === "danger" ? -1 : 1));
+}
+
 // ---------- 기간 비교 계산 ----------
 function aggregatePeriod(dailySlice) {
   const cost = dailySlice.reduce((s, d) => s + d.cost, 0);
@@ -649,7 +745,8 @@ export default function NaverAdsDashboard() {
         name: raw.name, industry: `실데이터 · 캠페인 ${raw.campaigns?.length || 0}개`,
         budget, budgetUnset, daily, ...base,
         status: budgetUnset ? (base.anomaly ? "warn" : "normal") : base.status,
-        issues: [], isReal: true,
+        issues: buildRealDiagnostics(raw.structure), isReal: true,
+        hasStructure: !!(raw.structure && raw.structure.length > 0),
         hasPurchaseData: !!purchaseData[id],
       };
     });
@@ -1210,7 +1307,9 @@ export default function NaverAdsDashboard() {
                       </div>
                       {acc.issues.length === 0 ? (
                         <div style={{ fontSize: 13.5, color: COLORS.textMuted, padding: "10px 2px" }}>
-                          {acc.isReal ? "키워드·그룹·소재 데이터가 아직 수집되지 않았습니다. 다음 단계에서 연동하면 여기에 진단 결과가 표시돼요." : "현재 감지된 구조적 이슈가 없습니다."}
+                          {acc.isReal
+                            ? (acc.hasStructure ? "현재 감지된 구조적 이슈가 없습니다." : "키워드·그룹·소재 데이터가 아직 수집되지 않았습니다. index.js를 최신 버전으로 교체 후 다시 실행하면 여기에 진단 결과가 표시돼요.")
+                            : "현재 감지된 구조적 이슈가 없습니다."}
                         </div>
                       ) : (
                         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>

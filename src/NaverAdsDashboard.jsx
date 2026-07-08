@@ -191,80 +191,99 @@ function genStructure(cfg) {
     const groups = GROUP_TEMPLATES.map((gname, gi) => {
       const nKw = 3 + Math.floor(rng() * 2);
       const keywords = Array.from({ length: nKw }).map((_, ki) => {
-        const impressions = Math.round(200 + rng() * 2500);
-        const clicks = Math.round(impressions * (0.008 + rng() * 0.035));
+        const impCnt = Math.round(200 + rng() * 2500);
+        const clkCnt = Math.round(impCnt * (0.008 + rng() * 0.035));
         const bid = Math.round(300 + rng() * 1200);
-        const cost = Math.round(clicks * bid * (0.8 + rng() * 0.4));
+        const salesAmt = Math.round(clkCnt * bid * (0.8 + rng() * 0.4));
         const convRate = rng() < 0.25 ? 0 : 0.01 + rng() * 0.06;
-        const conversions = Math.round(clicks * convRate);
+        const ccnt = Math.round(clkCnt * convRate);
+        const convAmt = Math.round(ccnt * (salesAmt / (clkCnt || 1)) * (8 + rng() * 6));
+        const avgRnk = +(1 + rng() * 6).toFixed(1);
         return {
-          name: kwPool[(ki + gi * 2) % kwPool.length] + (ki > 3 ? ` ${ki}` : ""),
+          keyword: kwPool[(ki + gi * 2) % kwPool.length] + (ki > 3 ? ` ${ki}` : ""),
           matchType: rng() > 0.5 ? "확장검색" : "구문검색",
-          bid, impressions, clicks, cost, conversions,
+          stats: { impCnt, clkCnt, salesAmt, ccnt, convAmt, avgRnk },
         };
       });
-      let remainShare = 1;
-      const creatives = Array.from({ length: 2 }).map((_, cri) => {
-        const share = cri === 1 ? remainShare : Math.min(remainShare, 0.5 + rng() * 0.4);
-        remainShare -= share;
-        return {
-          id: `CR-${ci}${gi}${cri}`,
-          headline: cri === 0 ? `${cfg.name} 공식몰 ${cfg.industry} 특가` : `${cfg.name} 신규회원 혜택 안내`,
-          ctr: 0.008 + rng() * 0.03, daysRunning: Math.round(10 + rng() * 40),
-          impressionShare: Math.max(share, 0.05),
-        };
-      });
-      return { id: `G-${ci}${gi}`, name: gname, keywords, creatives };
+      return { id: `G-${ci}${gi}`, name: gname, keywords };
     });
     return { id: `C-${ci}`, name: cname, groups };
   });
   return { campaigns, targetCPA };
 }
 
-function runDiagnostics(structure) {
+// ---------- 캠페인/그룹 단위 롤업 집계 (샘플·실데이터 공통) ----------
+function aggregateKeywordStats(keywords) {
+  let impressions = 0, clicks = 0, cost = 0, conversions = 0, convAmt = 0, rankSum = 0, rankWeight = 0;
+  (keywords || []).forEach((k) => {
+    const s = k.stats || {};
+    impressions += s.impCnt || 0;
+    clicks += s.clkCnt || 0;
+    cost += s.salesAmt || 0;
+    conversions += s.ccnt || 0;
+    convAmt += s.convAmt || 0;
+    if (s.avgRnk && s.impCnt) { rankSum += s.avgRnk * s.impCnt; rankWeight += s.impCnt; }
+  });
+  return {
+    impressions, clicks, cost, conversions, convAmt,
+    ctr: impressions > 0 ? (clicks / impressions) * 100 : 0,
+    cvr: clicks > 0 ? (conversions / clicks) * 100 : 0,
+    roas: cost > 0 ? (convAmt / cost) * 100 : 0,
+    cpa: conversions > 0 ? cost / conversions : null,
+    avgRank: rankWeight > 0 ? +(rankSum / rankWeight).toFixed(1) : null,
+  };
+}
+function groupAllKeywords(camp) { return (camp.groups || []).flatMap((g) => g.keywords || []); }
+
+// ---------- 캠페인>그룹>키워드 구조에서 진단 이슈 생성 (샘플·실데이터 공통) ----------
+function buildDiagnostics(campaigns, targetCPA) {
   const issues = [];
   let seq = 0;
-  structure.campaigns.forEach((camp) => {
-    camp.groups.forEach((grp) => {
-      const groupCost = grp.keywords.reduce((s, k) => s + k.cost, 0) || 1;
-      grp.keywords.forEach((kw) => {
-        const ctr = kw.clicks / (kw.impressions || 1);
-        const cpa = kw.conversions > 0 ? kw.cost / kw.conversions : null;
-        if (kw.clicks >= 15 && kw.conversions === 0 && kw.cost >= 30000) {
-          issues.push({ id: `I${seq++}`, level: "danger", scope: "키워드", path: `${camp.name} > ${grp.name} > "${kw.name}"`,
-            issue: `클릭 ${kw.clicks}회 발생, 전환 0건 · 누적 ${won(kw.cost)} 소진`,
-            action: `입찰가 20~30% 인하 또는 일시중지 검토. 검색어 리포트에서 실유입 검색어 확인 권장` });
+  (campaigns || []).forEach((camp) => {
+    (camp.groups || []).forEach((grp) => {
+      const keywords = (grp.keywords || []).filter((k) => k.stats);
+      const groupCost = keywords.reduce((s, k) => s + (k.stats.salesAmt || 0), 0) || 1;
+
+      keywords.forEach((kw) => {
+        const s = kw.stats;
+        const impressions = s.impCnt || 0;
+        const clicks = s.clkCnt || 0;
+        const cost = s.salesAmt || 0;
+        const conversions = s.ccnt || 0;
+        const ctr = impressions > 0 ? clicks / impressions : 0;
+        const cpa = conversions > 0 ? cost / conversions : null;
+
+        if (clicks >= 15 && conversions === 0 && cost >= 30000) {
+          issues.push({
+            id: `I${seq++}`, level: "danger", scope: "키워드", path: `${camp.name} > ${grp.name} > "${kw.keyword}"`,
+            issue: `클릭 ${clicks}회 발생, 전환 0건 · 누적 ${won(cost)} 소진`,
+            action: `입찰가 20~30% 인하 또는 일시중지 검토. 검색어 리포트에서 실유입 검색어 확인 권장`,
+          });
         }
-        if (kw.impressions >= 400 && ctr < 0.01) {
-          issues.push({ id: `I${seq++}`, level: "warn", scope: "키워드", path: `${camp.name} > ${grp.name} > "${kw.name}"`,
-            issue: `노출 ${kw.impressions.toLocaleString()}회 대비 클릭률 ${pct(ctr)}로 저조`,
-            action: `소재 문구와 키워드 연관성 점검, ${kw.matchType === "확장검색" ? "구문검색으로 전환 권장" : "입찰가 소폭 조정 권장"}` });
+        if (impressions >= 400 && ctr < 0.01) {
+          issues.push({
+            id: `I${seq++}`, level: "warn", scope: "키워드", path: `${camp.name} > ${grp.name} > "${kw.keyword}"`,
+            issue: `노출 ${impressions.toLocaleString()}회 대비 클릭률 ${pct(ctr)}로 저조`,
+            action: `소재 문구와 키워드 연관성 점검, ${kw.matchType === "확장검색" ? "구문검색으로 전환 권장" : "입찰가 소폭 조정 권장"}`,
+          });
         }
-        if (cpa && cpa > structure.targetCPA * 1.5) {
-          issues.push({ id: `I${seq++}`, level: "danger", scope: "키워드", path: `${camp.name} > ${grp.name} > "${kw.name}"`,
-            issue: `건당 전환비용 ${won(cpa)} · 목표 CPA(${won(structure.targetCPA)}) 대비 초과`,
-            action: `입찰가 인하 또는 해당 키워드 자동입찰 규칙 재설정 필요` });
+        if (targetCPA && cpa && cpa > targetCPA * 1.5) {
+          issues.push({
+            id: `I${seq++}`, level: "danger", scope: "키워드", path: `${camp.name} > ${grp.name} > "${kw.keyword}"`,
+            issue: `건당 전환비용 ${won(cpa)} · 목표 CPA(${won(targetCPA)}) 대비 초과`,
+            action: `입찰가 인하 또는 해당 키워드 자동입찰 규칙 재설정 필요`,
+          });
         }
       });
-      const topKw = [...grp.keywords].sort((a, b) => b.cost - a.cost)[0];
-      if (grp.keywords.length >= 3 && topKw && topKw.cost / groupCost > 0.6) {
-        issues.push({ id: `I${seq++}`, level: "warn", scope: "그룹", path: `${camp.name} > ${grp.name}`,
-          issue: `"${topKw.name}" 키워드 1개가 그룹 비용의 ${pct(topKw.cost / groupCost)} 차지`,
-          action: `해당 키워드를 별도 그룹으로 분리해 입찰가를 독립적으로 관리 권장` });
+
+      const topKw = [...keywords].sort((a, b) => (b.stats.salesAmt || 0) - (a.stats.salesAmt || 0))[0];
+      if (keywords.length >= 3 && topKw && (topKw.stats.salesAmt || 0) / groupCost > 0.6) {
+        issues.push({
+          id: `I${seq++}`, level: "warn", scope: "그룹", path: `${camp.name} > ${grp.name}`,
+          issue: `"${topKw.keyword}" 키워드 1개가 그룹 비용의 ${pct((topKw.stats.salesAmt || 0) / groupCost)} 차지`,
+          action: `해당 키워드를 별도 그룹으로 분리해 입찰가를 독립적으로 관리 권장`,
+        });
       }
-      const avgCtr = grp.creatives.reduce((s, c) => s + c.ctr, 0) / grp.creatives.length;
-      grp.creatives.forEach((cr) => {
-        if (cr.daysRunning > 25 && cr.impressionShare > 0.7) {
-          issues.push({ id: `I${seq++}`, level: "warn", scope: "소재", path: `${camp.name} > ${grp.name} > 소재 "${cr.headline}"`,
-            issue: `${cr.daysRunning}일간 동일 소재가 노출의 ${pct(cr.impressionShare)} 차지 · 소재 피로도 우려`,
-            action: `신규 소재 1~2개 추가 등록 후 A/B 테스트 진행 권장` });
-        }
-        if (cr.ctr < avgCtr * 0.5 && grp.creatives.length > 1) {
-          issues.push({ id: `I${seq++}`, level: "danger", scope: "소재", path: `${camp.name} > ${grp.name} > 소재 "${cr.headline}"`,
-            issue: `그룹 평균 CTR 대비 소재 CTR이 ${pct(cr.ctr)}로 크게 낮음`,
-            action: `문구 교체(혜택/가격/CTA 강조) 또는 해당 소재 노출 중지 권장` });
-        }
-      });
     });
   });
   return issues.sort((a, b) => (a.level === b.level ? 0 : a.level === "danger" ? -1 : 1));
@@ -295,102 +314,6 @@ function buildRealDaily(raw) {
       convAmt: v.convAmt, avgRank: v.rankWeight > 0 ? +(v.rankSum / v.rankWeight).toFixed(1) : null,
     };
   });
-}
-
-function adHeadline(ad) {
-  if (!ad) return "(소재 정보 없음)";
-  const a = ad.ad || {};
-  return a.headline || a.description1 || a.description || a.pcMobileDescription || `소재 ${ad.nccAdId || ""}`;
-}
-
-function daysSince(regTm) {
-  if (!regTm) return null;
-  const d = new Date(regTm);
-  if (isNaN(d.getTime())) return null;
-  return Math.max(0, Math.round((Date.now() - d.getTime()) / (1000 * 60 * 60 * 24)));
-}
-
-// ---------- 실데이터: 캠페인>그룹>키워드/소재 구조에서 진단 이슈 생성 ----------
-function buildRealDiagnostics(structure) {
-  const issues = [];
-  let seq = 0;
-  if (!structure) return issues;
-
-  structure.forEach((camp) => {
-    (camp.groups || []).forEach((grp) => {
-      const keywords = (grp.keywords || []).filter((k) => k.stats);
-      const groupCost = keywords.reduce((s, k) => s + (k.stats.salesAmt || 0), 0) || 1;
-
-      keywords.forEach((kw) => {
-        const s = kw.stats;
-        const impressions = s.impCnt || 0;
-        const clicks = s.clkCnt || 0;
-        const cost = s.salesAmt || 0;
-        const conversions = s.ccnt || 0;
-        const ctr = impressions > 0 ? clicks / impressions : 0;
-
-        if (clicks >= 15 && conversions === 0 && cost >= 30000) {
-          issues.push({
-            id: `R${seq++}`, level: "danger", scope: "키워드",
-            path: `${camp.name} > ${grp.name} > "${kw.keyword}"`,
-            issue: `클릭 ${clicks}회 발생, 전환 0건 · 누적 ${won(cost)} 소진`,
-            action: `입찰가 20~30% 인하 또는 일시중지 검토. 검색어 리포트에서 실유입 검색어 확인 권장`,
-          });
-        }
-        if (impressions >= 400 && ctr < 0.01) {
-          issues.push({
-            id: `R${seq++}`, level: "warn", scope: "키워드",
-            path: `${camp.name} > ${grp.name} > "${kw.keyword}"`,
-            issue: `노출 ${impressions.toLocaleString()}회 대비 클릭률 ${pct(ctr)}로 저조`,
-            action: `소재 문구와 키워드 연관성 점검 또는 입찰가 조정 권장`,
-          });
-        }
-      });
-
-      const topKw = [...keywords].sort((a, b) => (b.stats.salesAmt || 0) - (a.stats.salesAmt || 0))[0];
-      if (keywords.length >= 3 && topKw && (topKw.stats.salesAmt || 0) / groupCost > 0.6) {
-        issues.push({
-          id: `R${seq++}`, level: "warn", scope: "그룹",
-          path: `${camp.name} > ${grp.name}`,
-          issue: `"${topKw.keyword}" 키워드 1개가 그룹 비용의 ${pct((topKw.stats.salesAmt || 0) / groupCost)} 차지`,
-          action: `해당 키워드를 별도 그룹으로 분리해 입찰가를 독립적으로 관리 권장`,
-        });
-      }
-
-      const ads = (grp.ads || []).filter((a) => a.stats);
-      const totalAdImpr = ads.reduce((s, a) => s + (a.stats.impCnt || 0), 0) || 1;
-      const avgCtr = ads.length > 0
-        ? ads.reduce((s, a) => s + ((a.stats.impCnt || 0) > 0 ? (a.stats.clkCnt || 0) / a.stats.impCnt : 0), 0) / ads.length
-        : 0;
-
-      ads.forEach((ad) => {
-        const impr = ad.stats.impCnt || 0;
-        const clicks = ad.stats.clkCnt || 0;
-        const ctr = impr > 0 ? clicks / impr : 0;
-        const share = impr / totalAdImpr;
-        const running = daysSince(ad.regTm);
-
-        if (running != null && running > 25 && share > 0.7) {
-          issues.push({
-            id: `R${seq++}`, level: "warn", scope: "소재",
-            path: `${camp.name} > ${grp.name} > 소재 "${adHeadline(ad)}"`,
-            issue: `${running}일간 동일 소재가 노출의 ${pct(share)} 차지 · 소재 피로도 우려`,
-            action: `신규 소재 1~2개 추가 등록 후 A/B 테스트 진행 권장`,
-          });
-        }
-        if (ads.length > 1 && avgCtr > 0 && ctr < avgCtr * 0.5) {
-          issues.push({
-            id: `R${seq++}`, level: "danger", scope: "소재",
-            path: `${camp.name} > ${grp.name} > 소재 "${adHeadline(ad)}"`,
-            issue: `그룹 평균 CTR 대비 소재 CTR이 ${pct(ctr)}로 크게 낮음`,
-            action: `문구 교체(혜택/가격/CTA 강조) 또는 해당 소재 노출 중지 권장`,
-          });
-        }
-      });
-    });
-  });
-
-  return issues.sort((a, b) => (a.level === b.level ? 0 : a.level === "danger" ? -1 : 1));
 }
 
 // ---------- 기간 비교 계산 ----------
@@ -439,6 +362,36 @@ const GOAL_FIELDS = [
   { key: "roas", label: "ROAS", unit: "%", higherBetter: true, fmt: (v) => v.toFixed(0) + "%" },
   { key: "cpa", label: "전환당비용(CPA)", unit: "원", higherBetter: false, fmt: (v) => won(v) },
 ];
+// 전환 데이터가 없는 광고주에게는 아래 필드들을 목표/추천 로직에서 제외합니다
+const CONV_FIELD_KEYS = ["conversions", "cvr", "roas", "cpa"];
+
+// 목표 미달 시 지표별 추천 조치 (캠페인/그룹 공통)
+function recommendForMetric(fieldKey, actual, goalVal, higherBetter) {
+  if (actual == null || goalVal == null) return null;
+  const under = higherBetter ? actual < goalVal : actual > goalVal;
+  if (!under) return null;
+  const map = {
+    ctr: "소재 문구와 키워드 연관성을 점검하고, 검색의도와 맞지 않는 키워드는 매치타입을 좁혀보세요.",
+    impressions: "입찰가를 소폭 인상하거나 확장검색 키워드를 추가해 노출량을 늘려보세요.",
+    clicks: "입찰가 인상 또는 고클릭률 키워드 확장을 검토해보세요.",
+    avgRank: "입찰가를 인상해 노출 순위를 끌어올리는 것을 검토해보세요.",
+    conversions: "전환이 없는 키워드의 입찰가를 낮추고, 전환이 검증된 키워드·그룹에 예산을 재배분해보세요.",
+    cvr: "랜딩페이지·전환 퍼널을 점검하고, 전환 기여가 낮은 키워드는 축소를 검토해보세요.",
+    roas: "고비용 저전환 키워드의 입찰가를 낮추고 전환 효율이 높은 키워드 중심으로 예산을 재배분해보세요.",
+    cpa: "입찰가 인하 또는 저효율 키워드 일시중지를 검토해보세요.",
+  };
+  return map[fieldKey] || null;
+}
+
+// 전환 데이터가 없는 계정을 위한 트래픽 지표 기반 운영 플랜
+function nonConversionPlan(agg) {
+  const tips = [];
+  if (agg.impressions > 0 && agg.ctr < 1.5) tips.push("클릭률이 낮은 편이에요. 소재 문구와 키워드 연관성을 점검해보세요.");
+  if (agg.avgRank != null && agg.avgRank > 5) tips.push("평균 노출순위가 낮은 편이에요. 입찰가 인상을 검토해보세요.");
+  if (agg.clicks > 0 && agg.clicks < 30) tips.push("클릭 수가 적어 트래픽 자체를 늘리는 전략(키워드 확장·입찰가 인상)이 우선일 수 있어요.");
+  if (tips.length === 0) tips.push("현재 트래픽 지표(CTR·노출순위·클릭수) 기준으로는 특별한 이슈가 발견되지 않았어요.");
+  return tips;
+}
 
 const STATUS_META = {
   normal: { label: "정상", color: COLORS.safe, soft: COLORS.safeSoft, Icon: CheckCircle2 },
@@ -505,7 +458,9 @@ function DeltaTag({ d, higherBetter = true }) {
 
 function summarySentence(acc, cmp) {
   const c = cmp.current;
-  let msg = `[${acc.name}] 최근 ${cmp.curDays}일 집행액 ${won(c.cost)}, 노출 ${num(c.impressions)}회, 클릭 ${num(c.clicks)}회, 전환 ${num(c.conversions)}건.`;
+  let msg = acc.hasConversionTracking
+    ? `[${acc.name}] 최근 ${cmp.curDays}일 집행액 ${won(c.cost)}, 노출 ${num(c.impressions)}회, 클릭 ${num(c.clicks)}회, 전환 ${num(c.conversions)}건.`
+    : `[${acc.name}] 최근 ${cmp.curDays}일 집행액 ${won(c.cost)}, 노출 ${num(c.impressions)}회, 클릭 ${num(c.clicks)}회, CTR ${c.ctr.toFixed(2)}%.`;
   if (acc.anomaly) msg += ` ${acc.anomaly.day}에 전일 대비 비용이 ${acc.anomaly.type === "spike" ? "급증" : "급감"}(${pct(Math.abs(acc.anomaly.diff))})했습니다.`;
   if (!acc.budgetUnset) {
     msg += acc.spentSoFar > acc.budget
@@ -524,8 +479,11 @@ const PERIOD_PRESETS = [
 export default function NaverAdsDashboard() {
   const [dataMode, setDataMode] = useState("sample");
   const [rawRealAccounts, setRawRealAccounts] = useState(null);
+  const [rawStructureAccounts, setRawStructureAccounts] = useState(null);
   const [budgets, setBudgets] = useState({});
-  const [goals, setGoals] = useState({});
+  const [campaignGoals, setCampaignGoals] = useState({}); // { "accId|campId": {field: value} }
+  const [groupGoals, setGroupGoals] = useState({}); // { "accId|campId|grpId": {field: value} }
+  const [drill, setDrill] = useState({}); // { [accId]: {campaignId, groupId} }
   const [purchaseData, setPurchaseData] = useState({}); // { [accountId]: { [date]: {cnt, amt} } }
   const [purchaseUploadError, setPurchaseUploadError] = useState(null);
   const [loadingReal, setLoadingReal] = useState(true);
@@ -545,6 +503,7 @@ export default function NaverAdsDashboard() {
   const [adminNewOwner, setAdminNewOwner] = useState(TEAM_MEMBERS[0]);
   const [accountsJsonCopied, setAccountsJsonCopied] = useState(false);
   const fileInputRef = useRef(null);
+  const structureFileInputRef = useRef(null);
   const purchaseInputRef = useRef(null);
   const purchaseUploadTargetRef = useRef(null);
 
@@ -555,12 +514,20 @@ export default function NaverAdsDashboard() {
         if (res && res.value) { setRawRealAccounts(JSON.parse(res.value)); setDataMode("real"); }
       } catch (e) {}
       try {
+        const resStruct = await storage.get("real_structure_raw");
+        if (resStruct && resStruct.value) setRawStructureAccounts(JSON.parse(resStruct.value));
+      } catch (e) {}
+      try {
         const res2 = await storage.get("real_budgets");
         if (res2 && res2.value) setBudgets(JSON.parse(res2.value));
       } catch (e) {}
       try {
-        const res3 = await storage.get("account_goals");
-        if (res3 && res3.value) setGoals(JSON.parse(res3.value));
+        const res3 = await storage.get("campaign_goals");
+        if (res3 && res3.value) setCampaignGoals(JSON.parse(res3.value));
+      } catch (e) {}
+      try {
+        const res3b = await storage.get("group_goals");
+        if (res3b && res3b.value) setGroupGoals(JSON.parse(res3b.value));
       } catch (e) {}
       try {
         const res4 = await storage.get("purchase_data_all");
@@ -581,6 +548,10 @@ export default function NaverAdsDashboard() {
       try {
         const res8 = await storage.get("output_source_url");
         if (res8 && res8.value) { setSourceUrl(res8.value); setSourceUrlDraft(res8.value); }
+      } catch (e) {}
+      try {
+        const res9 = await storage.get("structure_source_url");
+        if (res9 && res9.value) { setStructureSourceUrl(res9.value); setStructureSourceUrlDraft(res9.value); }
       } catch (e) {}
       setLoadingReal(false);
     })();
@@ -672,10 +643,29 @@ export default function NaverAdsDashboard() {
     e.target.value = "";
   }
 
+  async function handleStructureFileUpload(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      setRawStructureAccounts(parsed);
+      try { await storage.set("real_structure_raw", text); } catch (err) {}
+    } catch (err) {
+      alert("파일을 읽는 중 문제가 발생했습니다. structure.json 파일이 맞는지 확인해주세요.\n\n" + err.message);
+    }
+    e.target.value = "";
+  }
+
   const [sourceUrl, setSourceUrl] = useState("");
   const [sourceUrlDraft, setSourceUrlDraft] = useState("");
   const [autoFetchStatus, setAutoFetchStatus] = useState(""); // "", "loading", "success", "error"
   const [autoFetchErrorMsg, setAutoFetchErrorMsg] = useState("");
+
+  const [structureSourceUrl, setStructureSourceUrl] = useState("");
+  const [structureSourceUrlDraft, setStructureSourceUrlDraft] = useState("");
+  const [structureFetchStatus, setStructureFetchStatus] = useState("");
+  const [structureFetchErrorMsg, setStructureFetchErrorMsg] = useState("");
 
   async function fetchFromSourceUrl(url) {
     if (!url) return;
@@ -699,8 +689,34 @@ export default function NaverAdsDashboard() {
     }
   }
 
+  async function fetchStructureFromSourceUrl(url) {
+    if (!url) return;
+    setStructureFetchStatus("loading");
+    setStructureFetchErrorMsg("");
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status} — 링크 주소가 정확한지 확인해주세요.`);
+      const text = await res.text();
+      const parsed = JSON.parse(text);
+      setRawStructureAccounts(parsed);
+      setStructureFetchStatus("success");
+      try {
+        await storage.set("real_structure_raw", text);
+        await storage.set("structure_source_url", url);
+      } catch (e) {}
+    } catch (err) {
+      setStructureFetchStatus("error");
+      setStructureFetchErrorMsg(err.message || String(err));
+    }
+  }
+
   useEffect(() => {
     if (!loadingReal && sourceUrl) fetchFromSourceUrl(sourceUrl);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadingReal]);
+
+  useEffect(() => {
+    if (!loadingReal && structureSourceUrl) fetchStructureFromSourceUrl(structureSourceUrl);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadingReal]);
 
@@ -710,10 +726,18 @@ export default function NaverAdsDashboard() {
     try { await storage.set("real_budgets", JSON.stringify(next)); } catch (e) {}
   }
 
-  async function updateGoal(id, field, value) {
-    const next = { ...goals, [id]: { ...(goals[id] || {}), [field]: value } };
-    setGoals(next);
-    try { await storage.set("account_goals", JSON.stringify(next)); } catch (e) {}
+  async function updateCampaignGoal(accId, campId, field, value) {
+    const key = `${accId}|${campId}`;
+    const next = { ...campaignGoals, [key]: { ...(campaignGoals[key] || {}), [field]: value } };
+    setCampaignGoals(next);
+    try { await storage.set("campaign_goals", JSON.stringify(next)); } catch (e) {}
+  }
+
+  async function updateGroupGoal(accId, campId, grpId, field, value) {
+    const key = `${accId}|${campId}|${grpId}`;
+    const next = { ...groupGoals, [key]: { ...(groupGoals[key] || {}), [field]: value } };
+    setGroupGoals(next);
+    try { await storage.set("group_goals", JSON.stringify(next)); } catch (e) {}
   }
 
   const presetDays = PERIOD_PRESETS.find((p) => p.key === periodPreset).days;
@@ -724,12 +748,21 @@ export default function NaverAdsDashboard() {
     const daily = mergeWithPurchaseData(dailyRaw, purchaseData[id]);
     const base = computeBaseMetrics(daily, cfg.budget, 5, 31);
     const structure = genStructure(cfg);
-    const issues = runDiagnostics(structure);
+    const issues = buildDiagnostics(structure.campaigns, structure.targetCPA);
+    const hasConversionTracking = daily.some((d) => d.conversions > 0) || !!purchaseData[id];
     return {
       id, name: cfg.name, industry: cfg.industry, budget: cfg.budget, budgetUnset: false,
       daily, ...base, issues, isReal: false, hasPurchaseData: !!purchaseData[id],
+      structureCampaigns: structure.campaigns, targetCPA: structure.targetCPA,
+      hasStructure: true, hasConversionTracking,
     };
   }), [purchaseData]);
+
+  const structureByCustomerId = useMemo(() => {
+    const map = {};
+    (rawStructureAccounts || []).forEach((r) => { map[String(r.customerId)] = r.structure || []; });
+    return map;
+  }, [rawStructureAccounts]);
 
   const realAccounts = useMemo(() => {
     if (!rawRealAccounts) return [];
@@ -740,17 +773,22 @@ export default function NaverAdsDashboard() {
       const budget = budgets[raw.customerId] || 0;
       const budgetUnset = !budget || budget <= 0;
       const base = computeBaseMetrics(daily, budget, daily.length, 30);
+      const structureCampaigns = structureByCustomerId[String(raw.customerId)] || raw.structure || [];
+      const targetCPA = !budgetUnset ? budget / 90 : null;
+      const hasConversionTracking = daily.some((d) => d.conversions > 0) || !!purchaseData[id];
       return {
         id, customerId: raw.customerId,
         name: raw.name, industry: `실데이터 · 캠페인 ${raw.campaigns?.length || 0}개`,
         budget, budgetUnset, daily, ...base,
         status: budgetUnset ? (base.anomaly ? "warn" : "normal") : base.status,
-        issues: buildRealDiagnostics(raw.structure), isReal: true,
-        hasStructure: !!(raw.structure && raw.structure.length > 0),
+        issues: buildDiagnostics(structureCampaigns, targetCPA), isReal: true,
+        structureCampaigns, targetCPA,
+        hasStructure: !!(structureCampaigns && structureCampaigns.length > 0),
         hasPurchaseData: !!purchaseData[id],
+        hasConversionTracking,
       };
     });
-  }, [rawRealAccounts, budgets, purchaseData]);
+  }, [rawRealAccounts, budgets, purchaseData, structureByCustomerId]);
 
   const accountsAll = dataMode === "real" ? realAccounts : sampleAccounts;
   const accounts = (activeTab && activeTab !== "admin" && dataMode === "real")
@@ -819,15 +857,34 @@ export default function NaverAdsDashboard() {
       "이번 기간 구매완료ROAS(%)": acc.hasPurchaseData ? +cmp.current.purchaseRoas.toFixed(1) : "",
     }));
     const goalRows = [];
-    accountsWithCmp.forEach(({ acc, cmp }) => {
-      const g = goals[acc.id] || {};
-      GOAL_FIELDS.forEach((f) => {
-        if (!g[f.key]) return;
-        const actual = cmp.current[f.key];
-        if (actual === null || actual === undefined) return;
-        const met = f.higherBetter ? actual >= g[f.key] : actual <= g[f.key];
-        goalRows.push({
-          "광고주명": acc.name, "지표": f.label, "목표": g[f.key], "실제": +actual.toFixed(2), "달성 여부": met ? "달성" : "미달",
+    accounts.forEach((acc) => {
+      const fields = acc.hasConversionTracking ? GOAL_FIELDS : GOAL_FIELDS.filter((f) => !CONV_FIELD_KEYS.includes(f.key));
+      (acc.structureCampaigns || []).forEach((camp) => {
+        const campAgg = aggregateKeywordStats(groupAllKeywords(camp));
+        const cg = campaignGoals[`${acc.id}|${camp.id}`] || {};
+        fields.forEach((f) => {
+          if (cg[f.key] === undefined || cg[f.key] === null || cg[f.key] === "") return;
+          const actual = campAgg[f.key];
+          if (actual === null || actual === undefined) return;
+          const met = f.higherBetter ? actual >= cg[f.key] : actual <= cg[f.key];
+          goalRows.push({
+            "광고주명": acc.name, "범위": "캠페인", "대상": camp.name, "지표": f.label,
+            "목표": cg[f.key], "실제": +actual.toFixed(2), "달성 여부": met ? "달성" : "미달",
+          });
+        });
+        (camp.groups || []).forEach((g) => {
+          const gAgg = aggregateKeywordStats(g.keywords);
+          const gg = groupGoals[`${acc.id}|${camp.id}|${g.id}`] || {};
+          fields.forEach((f) => {
+            if (gg[f.key] === undefined || gg[f.key] === null || gg[f.key] === "") return;
+            const actual = gAgg[f.key];
+            if (actual === null || actual === undefined) return;
+            const met = f.higherBetter ? actual >= gg[f.key] : actual <= gg[f.key];
+            goalRows.push({
+              "광고주명": acc.name, "범위": "그룹", "대상": `${camp.name} > ${g.name}`, "지표": f.label,
+              "목표": gg[f.key], "실제": +actual.toFixed(2), "달성 여부": met ? "달성" : "미달",
+            });
+          });
         });
       });
     });
@@ -850,6 +907,7 @@ export default function NaverAdsDashboard() {
     <div className="font-body" style={{ background: COLORS.bg, minHeight: "100vh", color: COLORS.textPrimary }}>
       <style>{fontStyle}</style>
       <input ref={fileInputRef} type="file" accept=".json" style={{ display: "none" }} onChange={handleFileUpload} />
+      <input ref={structureFileInputRef} type="file" accept=".json" style={{ display: "none" }} onChange={handleStructureFileUpload} />
       <input ref={purchaseInputRef} type="file" accept=".xlsx,.xls,.csv" style={{ display: "none" }} onChange={handlePurchaseFileUpload} />
 
       {/* 팀원별 탭 바 */}
@@ -925,6 +983,10 @@ export default function NaverAdsDashboard() {
                 display: "flex", alignItems: "center", gap: 8, background: COLORS.surface, color: COLORS.textPrimary,
                 border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "10px 16px", fontSize: 14, fontWeight: 500, cursor: "pointer",
               }}><Upload size={16} /> output.json 불러오기</button>
+              <button onClick={() => structureFileInputRef.current?.click()} style={{
+                display: "flex", alignItems: "center", gap: 8, background: COLORS.surface, color: COLORS.textPrimary,
+                border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "10px 16px", fontSize: 14, fontWeight: 500, cursor: "pointer",
+              }}><Upload size={16} /> structure.json 불러오기</button>
               <button onClick={handleExportExcel} style={{
                 display: "flex", alignItems: "center", gap: 8, background: COLORS.textPrimary, color: "#fff",
                 border: "none", borderRadius: 8, padding: "10px 16px", fontSize: 14, fontWeight: 500, cursor: "pointer",
@@ -954,6 +1016,31 @@ export default function NaverAdsDashboard() {
           {autoFetchStatus === "success" && (
             <div style={{ marginTop: 8, fontSize: 12.5, color: COLORS.safe, background: COLORS.safeSoft, borderRadius: 8, padding: "8px 12px" }}>
               불러오기 성공! 계정 {rawRealAccounts?.length || 0}건을 가져왔습니다.
+            </div>
+          )}
+
+          <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <input
+              value={structureSourceUrlDraft} onChange={(e) => setStructureSourceUrlDraft(e.target.value)}
+              placeholder="GitHub raw structure.json 주소 (예: https://raw.githubusercontent.com/아이디/저장소/main/structure.json)"
+              style={{ flex: "1 1 320px", border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "8px 12px", fontSize: 13 }}
+            />
+            <button onClick={() => { setStructureSourceUrl(structureSourceUrlDraft); fetchStructureFromSourceUrl(structureSourceUrlDraft); }} style={{
+              display: "flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 600,
+              background: COLORS.accentSoft, color: COLORS.accent, border: "none", borderRadius: 8, padding: "8px 14px", cursor: "pointer",
+            }}>
+              {structureFetchStatus === "loading" ? "불러오는 중..." : "링크로 자동 불러오기"}
+            </button>
+            {structureFetchStatus === "success" && <Check size={16} color={COLORS.safe} />}
+          </div>
+          {structureFetchStatus === "error" && (
+            <div style={{ marginTop: 8, fontSize: 12.5, color: COLORS.danger, background: COLORS.dangerSoft, borderRadius: 8, padding: "8px 12px" }}>
+              불러오기 실패: {structureFetchErrorMsg}
+            </div>
+          )}
+          {structureFetchStatus === "success" && (
+            <div style={{ marginTop: 8, fontSize: 12.5, color: COLORS.safe, background: COLORS.safeSoft, borderRadius: 8, padding: "8px 12px" }}>
+              불러오기 성공! 구조 데이터 {rawStructureAccounts?.length || 0}개 계정분을 가져왔습니다.
             </div>
           )}
 
@@ -1087,7 +1174,7 @@ export default function NaverAdsDashboard() {
         {dataMode === "real" && !loadingReal && (
           <div style={{ background: COLORS.accentSoft, border: `1px solid ${COLORS.accent}33`, borderRadius: 10, padding: "10px 16px", fontSize: 13, color: COLORS.textSecondary, marginBottom: 18 }}>
             index.js에서 fields에 ctr·avgRnk·ccnt·convAmt를 추가하고 days를 30으로 늘려 재수집하면, 노출순위 추이·전환율·ROAS까지 전부 채워져요.
-            아직 캠페인/키워드/소재 상세 데이터는 수집 전이라, 종합 진단 리포트는 다음 단계 연동 이후 표시됩니다.
+            아직 캠페인/그룹/키워드 상세 데이터는 수집 전이라, 종합 진단 리포트는 다음 단계 연동 이후 표시됩니다.
           </div>
         )}
 
@@ -1124,7 +1211,6 @@ export default function NaverAdsDashboard() {
             const isOpen = expandedId === acc.id;
             const pacingRatioNow = acc.budgetUnset ? 0 : acc.spentSoFar / acc.budget;
             const dangerIssues = acc.issues.filter((i) => i.level === "danger").length;
-            const accGoals = goals[acc.id] || {};
 
             return (
               <div key={acc.id} style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 12, overflow: "hidden" }}>
@@ -1230,8 +1316,12 @@ export default function NaverAdsDashboard() {
                         <CompareCard label="노출" cur={num(cmp.current.impressions) + "회"} d={delta(cmp.current.impressions, cmp.previous.impressions)} />
                         <CompareCard label="클릭" cur={num(cmp.current.clicks) + "회"} d={delta(cmp.current.clicks, cmp.previous.clicks)} />
                         <CompareCard label="CTR" cur={cmp.current.ctr.toFixed(2) + "%"} d={delta(cmp.current.ctr, cmp.previous.ctr)} />
-                        <CompareCard label="총 전환수" cur={num(cmp.current.conversions) + "건"} d={delta(cmp.current.conversions, cmp.previous.conversions)} />
-                        <CompareCard label="총 ROAS" cur={cmp.current.roas.toFixed(0) + "%"} d={delta(cmp.current.roas, cmp.previous.roas)} />
+                        {acc.hasConversionTracking && (
+                          <>
+                            <CompareCard label="총 전환수" cur={num(cmp.current.conversions) + "건"} d={delta(cmp.current.conversions, cmp.previous.conversions)} />
+                            <CompareCard label="총 ROAS" cur={cmp.current.roas.toFixed(0) + "%"} d={delta(cmp.current.roas, cmp.previous.roas)} />
+                          </>
+                        )}
                         {acc.hasPurchaseData && (
                           <>
                             <CompareCard label="구매완료 전환수" cur={num(cmp.current.purchaseCnt) + "건"} d={delta(cmp.current.purchaseCnt, cmp.previous.purchaseCnt)} />
@@ -1239,7 +1329,12 @@ export default function NaverAdsDashboard() {
                           </>
                         )}
                       </div>
-                      {!acc.hasPurchaseData && (
+                      {!acc.hasConversionTracking ? (
+                        <div style={{ display: "flex", alignItems: "flex-start", gap: 6, marginTop: 8, fontSize: 12, color: COLORS.textMuted }}>
+                          <Info size={13} style={{ marginTop: 1, flexShrink: 0 }} />
+                          <span>이 계정은 전환 데이터가 확인되지 않아요. 전환수·ROAS 대신 노출·클릭·CTR 등 트래픽 지표를 기준으로 성과를 분석하고 있어요.</span>
+                        </div>
+                      ) : !acc.hasPurchaseData && (
                         <div style={{ display: "flex", alignItems: "flex-start", gap: 6, marginTop: 8, fontSize: 12, color: COLORS.textMuted }}>
                           <Info size={13} style={{ marginTop: 1, flexShrink: 0 }} />
                           <span>위 "전환수/ROAS"는 구매완료·장바구니 등 설정된 모든 전환유형의 합계예요. 구매완료만 따로 보려면 검색광고 시스템 → 보고서 → 다차원보고서 → 전환에서 엑셀로 다운받아 업로드해주세요.</span>
@@ -1267,67 +1362,25 @@ export default function NaverAdsDashboard() {
 
                     <div style={{ marginTop: 22 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 10 }}>
-                        <Target size={15} color={COLORS.textSecondary} />
-                        <span style={{ fontSize: 12.5, color: COLORS.textMuted, fontWeight: 500 }}>목표(KPI) 대비 현황 — 최근 {cmp.curDays}일 기준</span>
-                      </div>
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 8 }} onClick={(e) => e.stopPropagation()}>
-                        {GOAL_FIELDS.map((f) => {
-                          const actual = cmp.current[f.key];
-                          const goalVal = accGoals[f.key];
-                          const hasGoal = goalVal !== undefined && goalVal !== null && goalVal !== "";
-                          const met = hasGoal && actual != null ? (f.higherBetter ? actual >= goalVal : actual <= goalVal) : null;
-                          return (
-                            <div key={f.key} style={{
-                              border: `1px solid ${met === false ? COLORS.danger : COLORS.border}`,
-                              background: met === false ? COLORS.dangerSoft : COLORS.surface,
-                              borderRadius: 10, padding: "10px 12px",
-                            }}>
-                              <div style={{ fontSize: 11.5, color: COLORS.textMuted, marginBottom: 4 }}>{f.label}</div>
-                              <div style={{ fontSize: 14, fontWeight: 600, color: met === false ? COLORS.danger : COLORS.textPrimary }}>
-                                {actual != null ? f.fmt(actual) : "—"}
-                              </div>
-                              <div style={{ display: "flex", alignItems: "center", gap: 4, marginTop: 4 }}>
-                                <span style={{ fontSize: 11, color: COLORS.textMuted }}>목표</span>
-                                <input type="number" defaultValue={hasGoal ? goalVal : ""} placeholder="미설정"
-                                  onBlur={(e) => updateGoal(acc.id, f.key, e.target.value === "" ? null : Number(e.target.value))}
-                                  style={{ width: 60, fontSize: 11.5, border: `1px solid ${COLORS.border}`, borderRadius: 5, padding: "2px 5px" }} />
-                                {met === false && <AlertTriangle size={12} color={COLORS.danger} />}
-                                {met === true && <CheckCircle2 size={12} color={COLORS.safe} />}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    <div style={{ marginTop: 22 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 10 }}>
                         <ListTree size={15} color={COLORS.textSecondary} />
-                        <span style={{ fontSize: 12.5, color: COLORS.textMuted, fontWeight: 500 }}>종합 진단 리포트 — 캠페인 / 그룹 / 키워드 / 소재</span>
+                        <span style={{ fontSize: 12.5, color: COLORS.textMuted, fontWeight: 500 }}>종합 진단 리포트 — 캠페인 → 그룹 → 키워드</span>
                       </div>
-                      {acc.issues.length === 0 ? (
+                      {!acc.hasStructure ? (
                         <div style={{ fontSize: 13.5, color: COLORS.textMuted, padding: "10px 2px" }}>
                           {acc.isReal
-                            ? (acc.hasStructure ? "현재 감지된 구조적 이슈가 없습니다." : "키워드·그룹·소재 데이터가 아직 수집되지 않았습니다. index.js를 최신 버전으로 교체 후 다시 실행하면 여기에 진단 결과가 표시돼요.")
+                            ? "캠페인·그룹·키워드 데이터가 아직 수집되지 않았습니다. index-structure.js 실행 후 다시 확인해주세요."
                             : "현재 감지된 구조적 이슈가 없습니다."}
                         </div>
                       ) : (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                          {acc.issues.map((iss) => {
-                            const lv = iss.level === "danger" ? { color: COLORS.danger, soft: COLORS.dangerSoft, label: "위험" } : { color: COLORS.warn, soft: COLORS.warnSoft, label: "주의" };
-                            return (
-                              <div key={iss.id} style={{ display: "grid", gridTemplateColumns: "auto auto 1fr", gap: 12, alignItems: "start", background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: "10px 14px" }}>
-                                <span style={{ background: lv.soft, color: lv.color, borderRadius: 999, padding: "3px 9px", fontSize: 11.5, fontWeight: 700, whiteSpace: "nowrap" }}>{lv.label}</span>
-                                <span className="font-mono" style={{ background: COLORS.accentSoft, color: COLORS.accent, borderRadius: 6, padding: "3px 8px", fontSize: 11, whiteSpace: "nowrap" }}>{iss.scope}</span>
-                                <div>
-                                  <div style={{ fontSize: 12, color: COLORS.textMuted, marginBottom: 2 }}>{iss.path}</div>
-                                  <div style={{ fontSize: 13.5, marginBottom: 3 }}>{iss.issue}</div>
-                                  <div style={{ fontSize: 13, color: COLORS.accent }}>▸ {iss.action}</div>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
+                        <DiagnosticExplorer
+                          acc={acc}
+                          campaignGoals={campaignGoals}
+                          groupGoals={groupGoals}
+                          updateCampaignGoal={updateCampaignGoal}
+                          updateGroupGoal={updateGroupGoal}
+                          drillState={drill[acc.id] || {}}
+                          setDrillState={(next) => setDrill((p) => ({ ...p, [acc.id]: next }))}
+                        />
                       )}
                     </div>
                   </div>
@@ -1360,6 +1413,245 @@ function KpiCard({ label, value, tone }) {
     <div style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 12, padding: "16px 18px" }}>
       <div style={{ fontSize: 12.5, color: COLORS.textMuted, marginBottom: 6 }}>{label}</div>
       <div className="font-display" style={{ fontSize: 22, fontWeight: 700, color: toneColor }}>{value}</div>
+    </div>
+  );
+}
+
+function Breadcrumb({ items }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 10, flexWrap: "wrap" }} onClick={(e) => e.stopPropagation()}>
+      {items.map((it, i) => (
+        <span key={i} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {i > 0 && <span style={{ color: COLORS.textMuted, fontSize: 12 }}>›</span>}
+          {it.onClick ? (
+            <button onClick={it.onClick} style={{ background: "none", border: "none", color: COLORS.accent, cursor: "pointer", fontSize: 12.5, fontWeight: 600, padding: 0 }}>
+              {it.label}
+            </button>
+          ) : (
+            <span style={{ fontSize: 12.5, fontWeight: 600, color: COLORS.textPrimary }}>{it.label}</span>
+          )}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+function GoalMiniInput({ value, onCommit, placeholder }) {
+  return (
+    <input
+      type="number" defaultValue={value ?? ""} placeholder={placeholder || "미설정"}
+      onBlur={(e) => onCommit(e.target.value === "" ? null : Number(e.target.value))}
+      onClick={(e) => e.stopPropagation()}
+      style={{ width: 64, fontSize: 11.5, border: `1px solid ${COLORS.border}`, borderRadius: 5, padding: "2px 5px" }}
+    />
+  );
+}
+
+// 캠페인/그룹 카드 안에 들어가는 목표 설정 + 실적 + 추천 액션 그리드
+function GoalGrid({ agg, goalMap, hasConv, onSetGoal }) {
+  const g = goalMap || {};
+  const fields = hasConv ? GOAL_FIELDS : GOAL_FIELDS.filter((f) => !CONV_FIELD_KEYS.includes(f.key));
+  const recs = [];
+  fields.forEach((f) => {
+    const goalVal = g[f.key];
+    const hasGoal = goalVal !== undefined && goalVal !== null && goalVal !== "";
+    if (hasGoal && agg[f.key] != null) {
+      const rec = recommendForMetric(f.key, agg[f.key], goalVal, f.higherBetter);
+      if (rec) recs.push({ field: f.label, rec });
+    }
+  });
+  return (
+    <div onClick={(e) => e.stopPropagation()}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8 }}>
+        {fields.map((f) => {
+          const actual = agg[f.key];
+          const goalVal = g[f.key];
+          const hasGoal = goalVal !== undefined && goalVal !== null && goalVal !== "";
+          const met = hasGoal && actual != null ? (f.higherBetter ? actual >= goalVal : actual <= goalVal) : null;
+          return (
+            <div key={f.key} style={{
+              border: `1px solid ${met === false ? COLORS.danger : COLORS.border}`,
+              background: met === false ? COLORS.dangerSoft : COLORS.surface,
+              borderRadius: 10, padding: "8px 10px",
+            }}>
+              <div style={{ fontSize: 11, color: COLORS.textMuted, marginBottom: 3 }}>{f.label}</div>
+              <div style={{ fontSize: 13, fontWeight: 600, color: met === false ? COLORS.danger : COLORS.textPrimary }}>
+                {actual != null ? f.fmt(actual) : "—"}
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 4, marginTop: 4 }}>
+                <span style={{ fontSize: 10.5, color: COLORS.textMuted }}>목표</span>
+                <GoalMiniInput value={hasGoal ? goalVal : ""} onCommit={(v) => onSetGoal(f.key, v)} />
+                {met === false && <AlertTriangle size={11} color={COLORS.danger} />}
+                {met === true && <CheckCircle2 size={11} color={COLORS.safe} />}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      {!hasConv && (
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 6, marginTop: 8, fontSize: 11.5, color: COLORS.textMuted }}>
+          <Info size={12} style={{ marginTop: 1, flexShrink: 0 }} />
+          <span>전환 데이터가 확인되지 않아 전환 관련 목표는 숨겼어요. 클릭률·노출·평균순위 등 트래픽 지표로 목표를 관리해보세요.</span>
+        </div>
+      )}
+      {recs.length > 0 && (
+        <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
+          {recs.map((r, i) => (
+            <div key={i} style={{ fontSize: 12, color: COLORS.accent }}>▸ [{r.field} 목표 미달] {r.rec}</div>
+          ))}
+        </div>
+      )}
+      {!hasConv && (
+        <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
+          {nonConversionPlan(agg).map((t, i) => (
+            <div key={i} style={{ fontSize: 12, color: COLORS.textSecondary }}>· {t}</div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// 종합 진단 리포트: 캠페인 → 그룹 → 키워드 3단 드릴다운
+function DiagnosticExplorer({ acc, campaignGoals, groupGoals, updateCampaignGoal, updateGroupGoal, drillState, setDrillState }) {
+  const campaigns = acc.structureCampaigns || [];
+  const campId = drillState.campaignId;
+  const groupId = drillState.groupId;
+  const camp = campId ? campaigns.find((c) => c.id === campId) : null;
+  const grp = camp && groupId ? (camp.groups || []).find((g) => g.id === groupId) : null;
+
+  const issuesFor = (prefix) => acc.issues.filter((i) => i.path === prefix || i.path.startsWith(prefix + " > "));
+
+  // ---- 키워드 목록 (그룹 선택됨) ----
+  if (camp && grp) {
+    const grpPrefix = `${camp.name} > ${grp.name}`;
+    const grpIssues = issuesFor(grpPrefix);
+    return (
+      <div>
+        <Breadcrumb items={[
+          { label: "전체 캠페인", onClick: () => setDrillState({}) },
+          { label: camp.name, onClick: () => setDrillState({ campaignId: camp.id }) },
+          { label: grp.name },
+        ]} />
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {(grp.keywords || []).map((kw) => {
+            const s = kw.stats || {};
+            const impressions = s.impCnt || 0, clicks = s.clkCnt || 0;
+            const ctr = impressions > 0 ? (clicks / impressions) * 100 : 0;
+            const kwPath = `${grpPrefix} > "${kw.keyword}"`;
+            const kwIssues = grpIssues.filter((i) => i.path === kwPath);
+            return (
+              <div key={kw.keyword} style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: "10px 14px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>
+                    {kw.keyword} <span style={{ fontSize: 11, color: COLORS.textMuted, fontWeight: 400 }}>({kw.matchType})</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: COLORS.textMuted }}>
+                    노출 {num(impressions)} · 클릭 {num(clicks)} · CTR {ctr.toFixed(2)}% · 비용 {won(s.salesAmt)}
+                    {acc.hasConversionTracking && <> · 전환 {num(s.ccnt || 0)}건</>}
+                    {s.avgRnk != null && <> · 평균순위 {s.avgRnk}위</>}
+                  </div>
+                </div>
+                {kwIssues.length > 0 && (
+                  <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 4 }}>
+                    {kwIssues.map((iss) => (
+                      <div key={iss.id} style={{ fontSize: 12 }}>
+                        <span style={{ color: iss.level === "danger" ? COLORS.danger : COLORS.warn, fontWeight: 700, marginRight: 6 }}>
+                          {iss.level === "danger" ? "위험" : "주의"}
+                        </span>
+                        {iss.issue} <span style={{ color: COLORS.accent }}>▸ {iss.action}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {(!grp.keywords || grp.keywords.length === 0) && (
+            <div style={{ fontSize: 13, color: COLORS.textMuted }}>이 그룹에는 아직 수집된 키워드가 없습니다.</div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // ---- 그룹 목록 (캠페인 선택됨) ----
+  if (camp) {
+    return (
+      <div>
+        <Breadcrumb items={[
+          { label: "전체 캠페인", onClick: () => setDrillState({}) },
+          { label: camp.name },
+        ]} />
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {(camp.groups || []).map((g) => {
+            const agg = aggregateKeywordStats(g.keywords);
+            const gPrefix = `${camp.name} > ${g.name}`;
+            const gIssues = issuesFor(gPrefix);
+            const goalKey = `${acc.id}|${camp.id}|${g.id}`;
+            return (
+              <div key={g.id}
+                style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: "12px 14px", cursor: "pointer" }}
+                onClick={() => setDrillState({ campaignId: camp.id, groupId: g.id })}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                  <div style={{ fontWeight: 600, fontSize: 14 }}>
+                    {g.name} <span style={{ fontSize: 11.5, color: COLORS.textMuted, fontWeight: 400 }}>키워드 {g.keywords?.length || 0}개</span>
+                  </div>
+                  {gIssues.length > 0 && <span style={{ fontSize: 11.5, color: COLORS.warn, fontWeight: 600 }}>이슈 {gIssues.length}건</span>}
+                </div>
+                <div style={{ fontSize: 12, color: COLORS.textMuted, marginTop: 4 }}>
+                  비용 {won(agg.cost)} · 노출 {num(agg.impressions)} · 클릭 {num(agg.clicks)} · CTR {agg.ctr.toFixed(2)}%
+                  {acc.hasConversionTracking && <> · 전환 {num(agg.conversions)}건 · ROAS {agg.roas.toFixed(0)}%</>}
+                  {agg.avgRank != null && <> · 평균순위 {agg.avgRank}위</>}
+                </div>
+                <div style={{ marginTop: 8 }}>
+                  <GoalGrid agg={agg} goalMap={groupGoals[goalKey]} hasConv={acc.hasConversionTracking}
+                    onSetGoal={(field, val) => updateGroupGoal(acc.id, camp.id, g.id, field, val)} />
+                </div>
+              </div>
+            );
+          })}
+          {(!camp.groups || camp.groups.length === 0) && (
+            <div style={{ fontSize: 13, color: COLORS.textMuted }}>이 캠페인에는 아직 수집된 그룹이 없습니다.</div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // ---- 캠페인 목록 (최상위) ----
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      {campaigns.map((c) => {
+        const kws = groupAllKeywords(c);
+        const agg = aggregateKeywordStats(kws);
+        const cIssues = issuesFor(c.name);
+        const goalKey = `${acc.id}|${c.id}`;
+        return (
+          <div key={c.id}
+            style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: "12px 14px", cursor: "pointer" }}
+            onClick={() => setDrillState({ campaignId: c.id })}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              <div style={{ fontWeight: 700, fontSize: 14.5 }}>
+                {c.name} <span style={{ fontSize: 11.5, color: COLORS.textMuted, fontWeight: 400 }}>그룹 {c.groups?.length || 0}개</span>
+              </div>
+              {cIssues.length > 0 && <span style={{ fontSize: 11.5, color: COLORS.warn, fontWeight: 600 }}>이슈 {cIssues.length}건</span>}
+            </div>
+            <div style={{ fontSize: 12, color: COLORS.textMuted, marginTop: 4 }}>
+              비용 {won(agg.cost)} · 노출 {num(agg.impressions)} · 클릭 {num(agg.clicks)} · CTR {agg.ctr.toFixed(2)}%
+              {acc.hasConversionTracking && <> · 전환 {num(agg.conversions)}건 · ROAS {agg.roas.toFixed(0)}%</>}
+              {agg.avgRank != null && <> · 평균순위 {agg.avgRank}위</>}
+            </div>
+            <div style={{ marginTop: 8 }}>
+              <GoalGrid agg={agg} goalMap={campaignGoals[goalKey]} hasConv={acc.hasConversionTracking}
+                onSetGoal={(field, val) => updateCampaignGoal(acc.id, c.id, field, val)} />
+            </div>
+          </div>
+        );
+      })}
+      {campaigns.length === 0 && (
+        <div style={{ fontSize: 13.5, color: COLORS.textMuted }}>캠페인 구조 데이터가 아직 없습니다.</div>
+      )}
     </div>
   );
 }

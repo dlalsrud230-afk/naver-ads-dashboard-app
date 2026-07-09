@@ -347,6 +347,62 @@ function computeComparison(daily, presetDays) {
   return { current: aggregatePeriod(cur), previous: aggregatePeriod(prev), curDays: cur.length, prevDays: prev.length };
 }
 
+// 네이버 stats API 원본 행(dateStart 등)을 내부 daily 포맷으로 변환 (계정/캠페인/그룹/키워드 공통)
+function dailyRowsFromRaw(rows) {
+  const dateMap = {};
+  (rows || []).forEach((row) => {
+    const d = row.dateStart;
+    if (!d) return;
+    if (!dateMap[d]) dateMap[d] = { cost: 0, impressions: 0, clicks: 0, conversions: 0, convAmt: 0, rankSum: 0, rankWeight: 0 };
+    dateMap[d].cost += row.salesAmt || 0;
+    dateMap[d].impressions += row.impCnt || 0;
+    dateMap[d].clicks += row.clkCnt || 0;
+    dateMap[d].conversions += row.ccnt || 0;
+    dateMap[d].convAmt += row.convAmt || 0;
+    if (row.avgRnk && row.impCnt) { dateMap[d].rankSum += row.avgRnk * row.impCnt; dateMap[d].rankWeight += row.impCnt; }
+  });
+  return Object.keys(dateMap).sort().map((d) => {
+    const v = dateMap[d];
+    return {
+      date: d, cost: v.cost, impressions: v.impressions, clicks: v.clicks, conversions: v.conversions,
+      convAmt: v.convAmt, avgRank: v.rankWeight > 0 ? +(v.rankSum / v.rankWeight).toFixed(1) : null,
+    };
+  });
+}
+
+// raw.stats(캠페인별 일별 데이터)를 캠페인 id별로 분리
+function perCampaignDaily(raw) {
+  const map = {};
+  (raw.stats || []).forEach((campStat) => {
+    map[campStat.campaignId] = dailyRowsFromRaw(campStat.data || []);
+  });
+  return map;
+}
+
+// 사용자가 달력에서 고른 기간 vs 그 직전 동일 길이 기간을 비교
+function computeComparisonByRange(daily, startDate, endDate) {
+  const sorted = [...(daily || [])].sort((a, b) => a.date.localeCompare(b.date));
+  const cur = sorted.filter((d) => d.date >= startDate && d.date <= endDate);
+  const days = Math.max(1, Math.round((new Date(endDate) - new Date(startDate)) / 86400000) + 1);
+  const prevEnd = new Date(startDate); prevEnd.setDate(prevEnd.getDate() - 1);
+  const prevStart = new Date(startDate); prevStart.setDate(prevStart.getDate() - days);
+  const prevStartStr = prevStart.toISOString().slice(0, 10);
+  const prevEndStr = prevEnd.toISOString().slice(0, 10);
+  const prev = sorted.filter((d) => d.date >= prevStartStr && d.date <= prevEndStr);
+  return {
+    current: aggregatePeriod(cur), previous: aggregatePeriod(prev),
+    curDays: cur.length, prevDays: prev.length, prevStart: prevStartStr, prevEnd: prevEndStr,
+  };
+}
+
+// 프리셋(최근 N일) 또는 사용자 지정 기간 중 현재 활성화된 기준으로 비교 계산
+function getComparison(daily, presetDays, customRange) {
+  if (customRange && customRange.start && customRange.end) {
+    return computeComparisonByRange(daily, customRange.start, customRange.end);
+  }
+  return computeComparison(daily, presetDays);
+}
+
 function delta(cur, prev) {
   if (prev === null || prev === undefined || prev === 0) return null;
   return (cur - prev) / Math.abs(prev);
@@ -362,36 +418,8 @@ const GOAL_FIELDS = [
   { key: "roas", label: "ROAS", unit: "%", higherBetter: true, fmt: (v) => v.toFixed(0) + "%" },
   { key: "cpa", label: "전환당비용(CPA)", unit: "원", higherBetter: false, fmt: (v) => won(v) },
 ];
-// 전환 데이터가 없는 광고주에게는 아래 필드들을 목표/추천 로직에서 제외합니다
+// 전환 데이터가 없는 광고주에게는 아래 필드들을 비교 화면에서 제외합니다
 const CONV_FIELD_KEYS = ["conversions", "cvr", "roas", "cpa"];
-
-// 목표 미달 시 지표별 추천 조치 (캠페인/그룹 공통)
-function recommendForMetric(fieldKey, actual, goalVal, higherBetter) {
-  if (actual == null || goalVal == null) return null;
-  const under = higherBetter ? actual < goalVal : actual > goalVal;
-  if (!under) return null;
-  const map = {
-    ctr: "소재 문구와 키워드 연관성을 점검하고, 검색의도와 맞지 않는 키워드는 매치타입을 좁혀보세요.",
-    impressions: "입찰가를 소폭 인상하거나 확장검색 키워드를 추가해 노출량을 늘려보세요.",
-    clicks: "입찰가 인상 또는 고클릭률 키워드 확장을 검토해보세요.",
-    avgRank: "입찰가를 인상해 노출 순위를 끌어올리는 것을 검토해보세요.",
-    conversions: "전환이 없는 키워드의 입찰가를 낮추고, 전환이 검증된 키워드·그룹에 예산을 재배분해보세요.",
-    cvr: "랜딩페이지·전환 퍼널을 점검하고, 전환 기여가 낮은 키워드는 축소를 검토해보세요.",
-    roas: "고비용 저전환 키워드의 입찰가를 낮추고 전환 효율이 높은 키워드 중심으로 예산을 재배분해보세요.",
-    cpa: "입찰가 인하 또는 저효율 키워드 일시중지를 검토해보세요.",
-  };
-  return map[fieldKey] || null;
-}
-
-// 전환 데이터가 없는 계정을 위한 트래픽 지표 기반 운영 플랜
-function nonConversionPlan(agg) {
-  const tips = [];
-  if (agg.impressions > 0 && agg.ctr < 1.5) tips.push("클릭률이 낮은 편이에요. 소재 문구와 키워드 연관성을 점검해보세요.");
-  if (agg.avgRank != null && agg.avgRank > 5) tips.push("평균 노출순위가 낮은 편이에요. 입찰가 인상을 검토해보세요.");
-  if (agg.clicks > 0 && agg.clicks < 30) tips.push("클릭 수가 적어 트래픽 자체를 늘리는 전략(키워드 확장·입찰가 인상)이 우선일 수 있어요.");
-  if (tips.length === 0) tips.push("현재 트래픽 지표(CTR·노출순위·클릭수) 기준으로는 특별한 이슈가 발견되지 않았어요.");
-  return tips;
-}
 
 const STATUS_META = {
   normal: { label: "정상", color: COLORS.safe, soft: COLORS.safeSoft, Icon: CheckCircle2 },
@@ -481,13 +509,14 @@ export default function NaverAdsDashboard() {
   const [rawRealAccounts, setRawRealAccounts] = useState(null);
   const [rawStructureAccounts, setRawStructureAccounts] = useState(null);
   const [budgets, setBudgets] = useState({});
-  const [campaignGoals, setCampaignGoals] = useState({}); // { "accId|campId": {field: value} }
-  const [groupGoals, setGroupGoals] = useState({}); // { "accId|campId|grpId": {field: value} }
   const [drill, setDrill] = useState({}); // { [accId]: {campaignId, groupId} }
   const [purchaseData, setPurchaseData] = useState({}); // { [accountId]: { [date]: {cnt, amt} } }
   const [purchaseUploadError, setPurchaseUploadError] = useState(null);
   const [loadingReal, setLoadingReal] = useState(true);
   const [periodPreset, setPeriodPreset] = useState("7");
+  const [customRange, setCustomRange] = useState(null); // { start, end } (YYYY-MM-DD) or null → use periodPreset
+  const [customStartDraft, setCustomStartDraft] = useState("");
+  const [customEndDraft, setCustomEndDraft] = useState("");
   const [teamPasswords, setTeamPasswords] = useState({}); // { [name]: password }
   const [ownerMap, setOwnerMap] = useState({}); // { [customerId]: ownerName } (하위호환용, 실제 배정은 teamRegistry 사용)
   const [teamRegistry, setTeamRegistry] = useState([]); // [{ customerId, name, owner }]
@@ -520,14 +549,6 @@ export default function NaverAdsDashboard() {
       try {
         const res2 = await storage.get("real_budgets");
         if (res2 && res2.value) setBudgets(JSON.parse(res2.value));
-      } catch (e) {}
-      try {
-        const res3 = await storage.get("campaign_goals");
-        if (res3 && res3.value) setCampaignGoals(JSON.parse(res3.value));
-      } catch (e) {}
-      try {
-        const res3b = await storage.get("group_goals");
-        if (res3b && res3b.value) setGroupGoals(JSON.parse(res3b.value));
       } catch (e) {}
       try {
         const res4 = await storage.get("purchase_data_all");
@@ -726,20 +747,6 @@ export default function NaverAdsDashboard() {
     try { await storage.set("real_budgets", JSON.stringify(next)); } catch (e) {}
   }
 
-  async function updateCampaignGoal(accId, campId, field, value) {
-    const key = `${accId}|${campId}`;
-    const next = { ...campaignGoals, [key]: { ...(campaignGoals[key] || {}), [field]: value } };
-    setCampaignGoals(next);
-    try { await storage.set("campaign_goals", JSON.stringify(next)); } catch (e) {}
-  }
-
-  async function updateGroupGoal(accId, campId, grpId, field, value) {
-    const key = `${accId}|${campId}|${grpId}`;
-    const next = { ...groupGoals, [key]: { ...(groupGoals[key] || {}), [field]: value } };
-    setGroupGoals(next);
-    try { await storage.set("group_goals", JSON.stringify(next)); } catch (e) {}
-  }
-
   const presetDays = PERIOD_PRESETS.find((p) => p.key === periodPreset).days;
 
   const sampleAccounts = useMemo(() => ADVERTISERS.map((cfg) => {
@@ -754,7 +761,7 @@ export default function NaverAdsDashboard() {
       id, name: cfg.name, industry: cfg.industry, budget: cfg.budget, budgetUnset: false,
       daily, ...base, issues, isReal: false, hasPurchaseData: !!purchaseData[id],
       structureCampaigns: structure.campaigns, targetCPA: structure.targetCPA,
-      hasStructure: true, hasConversionTracking,
+      hasStructure: true, hasConversionTracking, campaignDaily: {},
     };
   }), [purchaseData]);
 
@@ -776,13 +783,14 @@ export default function NaverAdsDashboard() {
       const structureCampaigns = structureByCustomerId[String(raw.customerId)] || raw.structure || [];
       const targetCPA = !budgetUnset ? budget / 90 : null;
       const hasConversionTracking = daily.some((d) => d.conversions > 0) || !!purchaseData[id];
+      const campaignDaily = perCampaignDaily(raw);
       return {
         id, customerId: raw.customerId,
         name: raw.name, industry: `실데이터 · 캠페인 ${raw.campaigns?.length || 0}개`,
         budget, budgetUnset, daily, ...base,
         status: budgetUnset ? (base.anomaly ? "warn" : "normal") : base.status,
         issues: buildDiagnostics(structureCampaigns, targetCPA), isReal: true,
-        structureCampaigns, targetCPA,
+        structureCampaigns, targetCPA, campaignDaily,
         hasStructure: !!(structureCampaigns && structureCampaigns.length > 0),
         hasPurchaseData: !!purchaseData[id],
         hasConversionTracking,
@@ -802,13 +810,14 @@ export default function NaverAdsDashboard() {
   const [query, setQuery] = useState("");
   const [expandedId, setExpandedId] = useState(null);
   const [copiedId, setCopiedId] = useState(null);
-  const [sortKey, setSortKey] = useState("pacingGap");
+  const [sortKey, setSortKey] = useState("cost");
 
-  const accountsWithCmp = useMemo(() => accounts.map((acc) => ({ acc, cmp: computeComparison(acc.daily, presetDays) })), [accounts, presetDays]);
+  const accountsWithCmp = useMemo(() => accounts.map((acc) => ({ acc, cmp: getComparison(acc.daily, presetDays, customRange) })), [accounts, presetDays, customRange]);
 
   const filtered = accountsWithCmp
     .filter(({ acc }) => acc.name.includes(query) || (acc.industry || "").includes(query))
     .sort((a, b) => {
+      if (sortKey === "cost") return b.cmp.current.cost - a.cmp.current.cost;
       if (sortKey === "pacingGap") return Math.abs(b.acc.pacingGap) - Math.abs(a.acc.pacingGap);
       if (sortKey === "budget") return b.acc.budget - a.acc.budget;
       if (sortKey === "issues") return b.acc.issues.length - a.acc.issues.length;
@@ -856,38 +865,6 @@ export default function NaverAdsDashboard() {
       "이번 기간 구매완료전환": acc.hasPurchaseData ? cmp.current.purchaseCnt : "",
       "이번 기간 구매완료ROAS(%)": acc.hasPurchaseData ? +cmp.current.purchaseRoas.toFixed(1) : "",
     }));
-    const goalRows = [];
-    accounts.forEach((acc) => {
-      const fields = acc.hasConversionTracking ? GOAL_FIELDS : GOAL_FIELDS.filter((f) => !CONV_FIELD_KEYS.includes(f.key));
-      (acc.structureCampaigns || []).forEach((camp) => {
-        const campAgg = aggregateKeywordStats(groupAllKeywords(camp));
-        const cg = campaignGoals[`${acc.id}|${camp.id}`] || {};
-        fields.forEach((f) => {
-          if (cg[f.key] === undefined || cg[f.key] === null || cg[f.key] === "") return;
-          const actual = campAgg[f.key];
-          if (actual === null || actual === undefined) return;
-          const met = f.higherBetter ? actual >= cg[f.key] : actual <= cg[f.key];
-          goalRows.push({
-            "광고주명": acc.name, "범위": "캠페인", "대상": camp.name, "지표": f.label,
-            "목표": cg[f.key], "실제": +actual.toFixed(2), "달성 여부": met ? "달성" : "미달",
-          });
-        });
-        (camp.groups || []).forEach((g) => {
-          const gAgg = aggregateKeywordStats(g.keywords);
-          const gg = groupGoals[`${acc.id}|${camp.id}|${g.id}`] || {};
-          fields.forEach((f) => {
-            if (gg[f.key] === undefined || gg[f.key] === null || gg[f.key] === "") return;
-            const actual = gAgg[f.key];
-            if (actual === null || actual === undefined) return;
-            const met = f.higherBetter ? actual >= gg[f.key] : actual <= gg[f.key];
-            goalRows.push({
-              "광고주명": acc.name, "범위": "그룹", "대상": `${camp.name} > ${g.name}`, "지표": f.label,
-              "목표": gg[f.key], "실제": +actual.toFixed(2), "달성 여부": met ? "달성" : "미달",
-            });
-          });
-        });
-      });
-    });
     const issueRows = [];
     accounts.forEach((a) => a.issues.forEach((i) => issueRows.push({
       "광고주명": a.name, "심각도": i.level === "danger" ? "위험" : "주의", "범위": i.scope,
@@ -897,7 +874,6 @@ export default function NaverAdsDashboard() {
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), "계정요약");
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(cmpRows), "기간비교");
-    if (goalRows.length > 0) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(goalRows), "목표달성");
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(dailyRows), "일별상세");
     if (issueRows.length > 0) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(issueRows), "진단리포트");
     XLSX.writeFile(wb, `네이버광고_계정리포트_${dataMode}_${Date.now()}.xlsx`);
@@ -1062,13 +1038,24 @@ export default function NaverAdsDashboard() {
             <div style={{ width: 1, background: COLORS.border, margin: "0 4px" }} />
 
             {PERIOD_PRESETS.map((p) => (
-              <button key={p.key} onClick={() => setPeriodPreset(p.key)} style={{
+              <button key={p.key} onClick={() => { setPeriodPreset(p.key); setCustomRange(null); }} style={{
                 fontSize: 13, fontWeight: 600, padding: "7px 14px", borderRadius: 999,
-                border: `1px solid ${periodPreset === p.key ? COLORS.purple : COLORS.border}`,
-                background: periodPreset === p.key ? COLORS.purpleSoft : COLORS.surface,
-                color: periodPreset === p.key ? COLORS.purple : COLORS.textSecondary, cursor: "pointer",
+                border: `1px solid ${!customRange && periodPreset === p.key ? COLORS.purple : COLORS.border}`,
+                background: !customRange && periodPreset === p.key ? COLORS.purpleSoft : COLORS.surface,
+                color: !customRange && periodPreset === p.key ? COLORS.purple : COLORS.textSecondary, cursor: "pointer",
               }}>{p.label} 비교</button>
             ))}
+
+            <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 10px", borderRadius: 999, border: `1px solid ${customRange ? COLORS.purple : COLORS.border}`, background: customRange ? COLORS.purpleSoft : COLORS.surface }}>
+              <input type="date" value={customStartDraft} onChange={(e) => setCustomStartDraft(e.target.value)}
+                style={{ border: "none", background: "transparent", fontSize: 12.5, width: 124, padding: 0, color: customRange ? COLORS.purple : COLORS.textSecondary }} />
+              <span style={{ fontSize: 12, color: COLORS.textMuted }}>~</span>
+              <input type="date" value={customEndDraft} onChange={(e) => setCustomEndDraft(e.target.value)}
+                style={{ border: "none", background: "transparent", fontSize: 12.5, width: 124, padding: 0, color: customRange ? COLORS.purple : COLORS.textSecondary }} />
+              <button onClick={() => { if (customStartDraft && customEndDraft) setCustomRange({ start: customStartDraft, end: customEndDraft }); }} style={{
+                fontSize: 12.5, fontWeight: 600, color: COLORS.purple, background: "none", border: "none", cursor: "pointer", padding: "0 2px",
+              }}>기간 적용</button>
+            </div>
           </div>
         </div>
       </div>
@@ -1193,6 +1180,7 @@ export default function NaverAdsDashboard() {
           </div>
           <select value={sortKey} onChange={(e) => setSortKey(e.target.value)}
             style={{ border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "8px 12px", fontSize: 14, background: COLORS.surface }}>
+            <option value="cost">소진 비용 큰 순</option>
             <option value="pacingGap">페이싱 이상 순</option>
             <option value="issues">진단 이슈 많은 순</option>
             <option value="budget">예산 큰 순</option>
@@ -1363,21 +1351,19 @@ export default function NaverAdsDashboard() {
                     <div style={{ marginTop: 22 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 10 }}>
                         <ListTree size={15} color={COLORS.textSecondary} />
-                        <span style={{ fontSize: 12.5, color: COLORS.textMuted, fontWeight: 500 }}>종합 진단 리포트 — 캠페인 → 그룹 → 키워드</span>
+                        <span style={{ fontSize: 12.5, color: COLORS.textMuted, fontWeight: 500 }}>기간 비교 리포트 — 캠페인 → 그룹 → 키워드</span>
                       </div>
                       {!acc.hasStructure ? (
                         <div style={{ fontSize: 13.5, color: COLORS.textMuted, padding: "10px 2px" }}>
                           {acc.isReal
                             ? "캠페인·그룹·키워드 데이터가 아직 수집되지 않았습니다. index-structure.js 실행 후 다시 확인해주세요."
-                            : "현재 감지된 구조적 이슈가 없습니다."}
+                            : "표시할 구조 데이터가 없습니다."}
                         </div>
                       ) : (
-                        <DiagnosticExplorer
+                        <ComparisonExplorer
                           acc={acc}
-                          campaignGoals={campaignGoals}
-                          groupGoals={groupGoals}
-                          updateCampaignGoal={updateCampaignGoal}
-                          updateGroupGoal={updateGroupGoal}
+                          presetDays={presetDays}
+                          customRange={customRange}
                           drillState={drill[acc.id] || {}}
                           setDrillState={(next) => setDrill((p) => ({ ...p, [acc.id]: next }))}
                         />
@@ -1436,96 +1422,108 @@ function Breadcrumb({ items }) {
   );
 }
 
-function GoalMiniInput({ value, onCommit, placeholder }) {
-  return (
-    <input
-      type="number" defaultValue={value ?? ""} placeholder={placeholder || "미설정"}
-      onBlur={(e) => onCommit(e.target.value === "" ? null : Number(e.target.value))}
-      onClick={(e) => e.stopPropagation()}
-      style={{ width: 64, fontSize: 11.5, border: `1px solid ${COLORS.border}`, borderRadius: 5, padding: "2px 5px" }}
-    />
-  );
+// 지표 하나의 증감률 텍스트 + 색상
+function deltaCell(cur, prev) {
+  if (prev === null || prev === undefined || prev === 0) {
+    if (cur === 0 || cur == null) return { text: "—", color: COLORS.textMuted };
+    return { text: "신규", color: COLORS.textMuted };
+  }
+  const pct = ((cur - prev) / Math.abs(prev)) * 100;
+  const sign = pct > 0 ? "+" : "";
+  const color = pct > 0 ? COLORS.safe : pct < 0 ? COLORS.danger : COLORS.textMuted;
+  return { text: `${sign}${pct.toFixed(1)}%`, color };
+}
+function deltaCellAbs(cur, prev, unit) {
+  if (prev === null || prev === undefined || cur === null || cur === undefined) return { text: "—", color: COLORS.textMuted };
+  const diff = cur - prev;
+  const sign = diff > 0 ? "+" : "";
+  const color = diff > 0 ? COLORS.safe : diff < 0 ? COLORS.danger : COLORS.textMuted;
+  return { text: `${sign}${diff.toFixed(1)}${unit}`, color };
 }
 
-// 캠페인/그룹 카드 안에 들어가는 목표 설정 + 실적 + 추천 액션 그리드
-function GoalGrid({ agg, goalMap, hasConv, onSetGoal }) {
-  const g = goalMap || {};
-  const fields = hasConv ? GOAL_FIELDS : GOAL_FIELDS.filter((f) => !CONV_FIELD_KEYS.includes(f.key));
-  const recs = [];
-  fields.forEach((f) => {
-    const goalVal = g[f.key];
-    const hasGoal = goalVal !== undefined && goalVal !== null && goalVal !== "";
-    if (hasGoal && agg[f.key] != null) {
-      const rec = recommendForMetric(f.key, agg[f.key], goalVal, f.higherBetter);
-      if (rec) recs.push({ field: f.label, rec });
-    }
-  });
-  return (
-    <div onClick={(e) => e.stopPropagation()}>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8 }}>
-        {fields.map((f) => {
-          const actual = agg[f.key];
-          const goalVal = g[f.key];
-          const hasGoal = goalVal !== undefined && goalVal !== null && goalVal !== "";
-          const met = hasGoal && actual != null ? (f.higherBetter ? actual >= goalVal : actual <= goalVal) : null;
-          return (
-            <div key={f.key} style={{
-              border: `1px solid ${met === false ? COLORS.danger : COLORS.border}`,
-              background: met === false ? COLORS.dangerSoft : COLORS.surface,
-              borderRadius: 10, padding: "8px 10px",
-            }}>
-              <div style={{ fontSize: 11, color: COLORS.textMuted, marginBottom: 3 }}>{f.label}</div>
-              <div style={{ fontSize: 13, fontWeight: 600, color: met === false ? COLORS.danger : COLORS.textPrimary }}>
-                {actual != null ? f.fmt(actual) : "—"}
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 4, marginTop: 4 }}>
-                <span style={{ fontSize: 10.5, color: COLORS.textMuted }}>목표</span>
-                <GoalMiniInput value={hasGoal ? goalVal : ""} onCommit={(v) => onSetGoal(f.key, v)} />
-                {met === false && <AlertTriangle size={11} color={COLORS.danger} />}
-                {met === true && <CheckCircle2 size={11} color={COLORS.safe} />}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      {!hasConv && (
-        <div style={{ display: "flex", alignItems: "flex-start", gap: 6, marginTop: 8, fontSize: 11.5, color: COLORS.textMuted }}>
-          <Info size={12} style={{ marginTop: 1, flexShrink: 0 }} />
-          <span>전환 데이터가 확인되지 않아 전환 관련 목표는 숨겼어요. 클릭률·노출·평균순위 등 트래픽 지표로 목표를 관리해보세요.</span>
-        </div>
-      )}
-      {recs.length > 0 && (
-        <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
-          {recs.map((r, i) => (
-            <div key={i} style={{ fontSize: 12, color: COLORS.accent }}>▸ [{r.field} 목표 미달] {r.rec}</div>
-          ))}
-        </div>
-      )}
-      {!hasConv && (
-        <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
-          {nonConversionPlan(agg).map((t, i) => (
-            <div key={i} style={{ fontSize: 12, color: COLORS.textSecondary }}>· {t}</div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-// 종합 진단 리포트: 캠페인 → 그룹 → 키워드 3단 드릴다운
-function DiagnosticExplorer({ acc, campaignGoals, groupGoals, updateCampaignGoal, updateGroupGoal, drillState, setDrillState }) {
+// 기간 비교 리포트: 캠페인 → 그룹 → 키워드 3단 드릴다운 (추천/목표 없이 순수 비교 데이터만 표시)
+function ComparisonExplorer({ acc, presetDays, customRange, drillState, setDrillState }) {
   const campaigns = acc.structureCampaigns || [];
   const campId = drillState.campaignId;
   const groupId = drillState.groupId;
   const camp = campId ? campaigns.find((c) => c.id === campId) : null;
   const grp = camp && groupId ? (camp.groups || []).find((g) => g.id === groupId) : null;
+  const hasConv = acc.hasConversionTracking;
 
-  const issuesFor = (prefix) => acc.issues.filter((i) => i.path === prefix || i.path.startsWith(prefix + " > "));
+  function cmpFromDailyRows(rawRows) {
+    const rows = dailyRowsFromRaw(rawRows);
+    if (rows.length === 0) return null;
+    return customRange && customRange.start && customRange.end
+      ? computeComparisonByRange(rows, customRange.start, customRange.end)
+      : computeComparison(rows, presetDays);
+  }
+
+  const gridTemplate = hasConv
+    ? "minmax(180px,2fr) 110px 100px 75px 65px 75px 85px"
+    : "minmax(180px,2fr) 110px 100px 75px 65px 85px";
+
+  function HeaderRow() {
+    return (
+      <div style={{ display: "grid", gridTemplateColumns: gridTemplate, gap: 6, padding: "0 14px", marginBottom: 4, fontSize: 11, color: COLORS.textMuted, fontWeight: 600 }}>
+        <span>이름</span>
+        <span style={{ textAlign: "right" }}>비용</span>
+        <span style={{ textAlign: "right" }}>노출</span>
+        <span style={{ textAlign: "right" }}>클릭</span>
+        <span style={{ textAlign: "right" }}>CTR</span>
+        {hasConv && <span style={{ textAlign: "right" }}>전환</span>}
+        <span style={{ textAlign: "right" }}>평균순위</span>
+      </div>
+    );
+  }
+
+  // 현재/이전 값 + 증감을 한 줄에 표시하는 공용 행
+  function CompareRow({ name, sub, cur, cmp, onClick, warnBorder }) {
+    const d = cmp
+      ? {
+          cost: deltaCell(cur.cost, cmp.previous.cost),
+          impressions: deltaCell(cur.impressions, cmp.previous.impressions),
+          clicks: deltaCell(cur.clicks, cmp.previous.clicks),
+          ctr: deltaCellAbs(cur.ctr, cmp.previous.ctr, "%p"),
+          conversions: deltaCell(cur.conversions, cmp.previous.conversions),
+          avgRank: cur.avgRank != null && cmp.previous.avgRank != null ? deltaCellAbs(cur.avgRank, cmp.previous.avgRank, "위") : null,
+        }
+      : null;
+    return (
+      <div style={{ background: COLORS.surface, border: `1px solid ${warnBorder || COLORS.border}`, borderRadius: 8, padding: "8px 14px", cursor: onClick ? "pointer" : "default" }}
+        onClick={onClick}>
+        <div style={{ display: "grid", gridTemplateColumns: gridTemplate, gap: 6, alignItems: "center", fontSize: 13 }}>
+          <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={name}>
+            {name} {sub && <span style={{ fontSize: 11, color: COLORS.textMuted, fontWeight: 400 }}>{sub}</span>}
+          </span>
+          <span style={{ textAlign: "right" }}>{won(cur.cost)}</span>
+          <span style={{ textAlign: "right" }}>{num(cur.impressions)}</span>
+          <span style={{ textAlign: "right" }}>{num(cur.clicks)}</span>
+          <span style={{ textAlign: "right" }}>{cur.ctr.toFixed(2)}%</span>
+          {hasConv && <span style={{ textAlign: "right" }}>{num(cur.conversions)}</span>}
+          <span style={{ textAlign: "right" }}>{cur.avgRank != null ? `${cur.avgRank}위` : "—"}</span>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: gridTemplate, gap: 6, marginTop: 2, fontSize: 11 }}>
+          <span></span>
+          {d ? (
+            <>
+              <span style={{ textAlign: "right", color: d.cost.color }}>{d.cost.text}</span>
+              <span style={{ textAlign: "right", color: d.impressions.color }}>{d.impressions.text}</span>
+              <span style={{ textAlign: "right", color: d.clicks.color }}>{d.clicks.text}</span>
+              <span style={{ textAlign: "right", color: d.ctr.color }}>{d.ctr.text}</span>
+              {hasConv && <span style={{ textAlign: "right", color: d.conversions.color }}>{d.conversions.text}</span>}
+              <span style={{ textAlign: "right", color: d.avgRank ? d.avgRank.color : COLORS.textMuted }}>{d.avgRank ? d.avgRank.text : "—"}</span>
+            </>
+          ) : (
+            <span style={{ gridColumn: `2 / -1`, textAlign: "right", color: COLORS.textMuted }}>직전 기간 비교 데이터 없음 (최근 30일 누적 기준)</span>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   // ---- 키워드 목록 (그룹 선택됨) ----
   if (camp && grp) {
-    const grpPrefix = `${camp.name} > ${grp.name}`;
-    const grpIssues = issuesFor(grpPrefix);
+    const keywords = [...(grp.keywords || [])].sort((a, b) => (b.stats?.salesAmt || 0) - (a.stats?.salesAmt || 0));
     return (
       <div>
         <Breadcrumb items={[
@@ -1533,43 +1531,29 @@ function DiagnosticExplorer({ acc, campaignGoals, groupGoals, updateCampaignGoal
           { label: camp.name, onClick: () => setDrillState({ campaignId: camp.id }) },
           { label: grp.name },
         ]} />
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {(grp.keywords || []).map((kw) => {
+        <HeaderRow />
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          {keywords.map((kw) => {
             const s = kw.stats || {};
             const impressions = s.impCnt || 0, clicks = s.clkCnt || 0;
-            const ctr = impressions > 0 ? (clicks / impressions) * 100 : 0;
-            const kwPath = `${grpPrefix} > "${kw.keyword}"`;
-            const kwIssues = grpIssues.filter((i) => i.path === kwPath);
+            const cur = {
+              cost: s.salesAmt || 0, impressions, clicks,
+              ctr: impressions > 0 ? (clicks / impressions) * 100 : 0,
+              conversions: s.ccnt || 0, avgRank: s.avgRnk != null ? s.avgRnk : null,
+            };
+            const cmp = kw.daily ? cmpFromDailyRows(kw.daily) : null;
             return (
-              <div key={kw.keyword} style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: "10px 14px" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                    {kw.keyword} <span style={{ fontSize: 11, color: COLORS.textMuted, fontWeight: 400 }}>({kw.matchType})</span>
-                  </div>
-                  <div style={{ fontSize: 12, color: COLORS.textMuted }}>
-                    노출 {num(impressions)} · 클릭 {num(clicks)} · CTR {ctr.toFixed(2)}% · 비용 {won(s.salesAmt)}
-                    {acc.hasConversionTracking && <> · 전환 {num(s.ccnt || 0)}건</>}
-                    {s.avgRnk != null && <> · 평균순위 {s.avgRnk}위</>}
-                  </div>
-                </div>
-                {kwIssues.length > 0 && (
-                  <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 4 }}>
-                    {kwIssues.map((iss) => (
-                      <div key={iss.id} style={{ fontSize: 12 }}>
-                        <span style={{ color: iss.level === "danger" ? COLORS.danger : COLORS.warn, fontWeight: 700, marginRight: 6 }}>
-                          {iss.level === "danger" ? "위험" : "주의"}
-                        </span>
-                        {iss.issue} <span style={{ color: COLORS.accent }}>▸ {iss.action}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <CompareRow key={kw.nccKeywordId || kw.keyword}
+                name={kw.keyword} sub={kw.matchType ? `(${kw.matchType})` : ""}
+                cur={cur} cmp={cmp} />
             );
           })}
-          {(!grp.keywords || grp.keywords.length === 0) && (
-            <div style={{ fontSize: 13, color: COLORS.textMuted }}>이 그룹에는 아직 수집된 키워드가 없습니다.</div>
+          {keywords.length === 0 && (
+            <div style={{ fontSize: 13, color: COLORS.textMuted, padding: "0 14px" }}>이 그룹에는 실적이 있는 키워드가 없습니다.</div>
           )}
+        </div>
+        <div style={{ fontSize: 11.5, color: COLORS.textMuted, marginTop: 8, padding: "0 2px" }}>
+          비용·전환 상위 키워드만 기간 비교가 표시돼요. 나머지는 최근 30일 누적 값만 보여드려요.
         </div>
       </div>
     );
@@ -1577,42 +1561,26 @@ function DiagnosticExplorer({ acc, campaignGoals, groupGoals, updateCampaignGoal
 
   // ---- 그룹 목록 (캠페인 선택됨) ----
   if (camp) {
+    const groupsWithCmp = (camp.groups || []).map((g) => {
+      const agg = aggregateKeywordStats(g.keywords);
+      const cmp = cmpFromDailyRows(g.daily);
+      const cur = cmp ? cmp.current : agg;
+      return { g, cur, cmp };
+    }).sort((a, b) => b.cur.cost - a.cur.cost);
     return (
       <div>
         <Breadcrumb items={[
           { label: "전체 캠페인", onClick: () => setDrillState({}) },
           { label: camp.name },
         ]} />
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {(camp.groups || []).map((g) => {
-            const agg = aggregateKeywordStats(g.keywords);
-            const gPrefix = `${camp.name} > ${g.name}`;
-            const gIssues = issuesFor(gPrefix);
-            const goalKey = `${acc.id}|${camp.id}|${g.id}`;
-            return (
-              <div key={g.id}
-                style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: "12px 14px", cursor: "pointer" }}
-                onClick={() => setDrillState({ campaignId: camp.id, groupId: g.id })}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                  <div style={{ fontWeight: 600, fontSize: 14 }}>
-                    {g.name} <span style={{ fontSize: 11.5, color: COLORS.textMuted, fontWeight: 400 }}>키워드 {g.keywords?.length || 0}개</span>
-                  </div>
-                  {gIssues.length > 0 && <span style={{ fontSize: 11.5, color: COLORS.warn, fontWeight: 600 }}>이슈 {gIssues.length}건</span>}
-                </div>
-                <div style={{ fontSize: 12, color: COLORS.textMuted, marginTop: 4 }}>
-                  비용 {won(agg.cost)} · 노출 {num(agg.impressions)} · 클릭 {num(agg.clicks)} · CTR {agg.ctr.toFixed(2)}%
-                  {acc.hasConversionTracking && <> · 전환 {num(agg.conversions)}건 · ROAS {agg.roas.toFixed(0)}%</>}
-                  {agg.avgRank != null && <> · 평균순위 {agg.avgRank}위</>}
-                </div>
-                <div style={{ marginTop: 8 }}>
-                  <GoalGrid agg={agg} goalMap={groupGoals[goalKey]} hasConv={acc.hasConversionTracking}
-                    onSetGoal={(field, val) => updateGroupGoal(acc.id, camp.id, g.id, field, val)} />
-                </div>
-              </div>
-            );
-          })}
+        <HeaderRow />
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          {groupsWithCmp.map(({ g, cur, cmp }) => (
+            <CompareRow key={g.id} name={g.name} sub={`키워드 ${g.keywords?.length || 0}개`}
+              cur={cur} cmp={cmp} onClick={() => setDrillState({ campaignId: camp.id, groupId: g.id })} />
+          ))}
           {(!camp.groups || camp.groups.length === 0) && (
-            <div style={{ fontSize: 13, color: COLORS.textMuted }}>이 캠페인에는 아직 수집된 그룹이 없습니다.</div>
+            <div style={{ fontSize: 13, color: COLORS.textMuted, padding: "0 14px" }}>이 캠페인에는 아직 수집된 그룹이 없습니다.</div>
           )}
         </div>
       </div>
@@ -1620,38 +1588,30 @@ function DiagnosticExplorer({ acc, campaignGoals, groupGoals, updateCampaignGoal
   }
 
   // ---- 캠페인 목록 (최상위) ----
+  const campaignsWithCmp = campaigns.map((c) => {
+    const rawCampDaily = acc.campaignDaily ? acc.campaignDaily[c.id] : null;
+    const cmp = rawCampDaily && rawCampDaily.length > 0
+      ? (customRange && customRange.start && customRange.end
+          ? computeComparisonByRange(rawCampDaily, customRange.start, customRange.end)
+          : computeComparison(rawCampDaily, presetDays))
+      : null;
+    const cur = cmp ? cmp.current : aggregateKeywordStats(groupAllKeywords(c));
+    return { c, cur, cmp };
+  }).sort((a, b) => b.cur.cost - a.cur.cost);
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      {campaigns.map((c) => {
-        const kws = groupAllKeywords(c);
-        const agg = aggregateKeywordStats(kws);
-        const cIssues = issuesFor(c.name);
-        const goalKey = `${acc.id}|${c.id}`;
-        return (
-          <div key={c.id}
-            style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: "12px 14px", cursor: "pointer" }}
-            onClick={() => setDrillState({ campaignId: c.id })}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-              <div style={{ fontWeight: 700, fontSize: 14.5 }}>
-                {c.name} <span style={{ fontSize: 11.5, color: COLORS.textMuted, fontWeight: 400 }}>그룹 {c.groups?.length || 0}개</span>
-              </div>
-              {cIssues.length > 0 && <span style={{ fontSize: 11.5, color: COLORS.warn, fontWeight: 600 }}>이슈 {cIssues.length}건</span>}
-            </div>
-            <div style={{ fontSize: 12, color: COLORS.textMuted, marginTop: 4 }}>
-              비용 {won(agg.cost)} · 노출 {num(agg.impressions)} · 클릭 {num(agg.clicks)} · CTR {agg.ctr.toFixed(2)}%
-              {acc.hasConversionTracking && <> · 전환 {num(agg.conversions)}건 · ROAS {agg.roas.toFixed(0)}%</>}
-              {agg.avgRank != null && <> · 평균순위 {agg.avgRank}위</>}
-            </div>
-            <div style={{ marginTop: 8 }}>
-              <GoalGrid agg={agg} goalMap={campaignGoals[goalKey]} hasConv={acc.hasConversionTracking}
-                onSetGoal={(field, val) => updateCampaignGoal(acc.id, c.id, field, val)} />
-            </div>
-          </div>
-        );
-      })}
-      {campaigns.length === 0 && (
-        <div style={{ fontSize: 13.5, color: COLORS.textMuted }}>캠페인 구조 데이터가 아직 없습니다.</div>
-      )}
+    <div>
+      <HeaderRow />
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {campaignsWithCmp.map(({ c, cur, cmp }) => (
+          <CompareRow key={c.id} name={c.name} sub={`그룹 ${c.groups?.length || 0}개`}
+            cur={cur} cmp={cmp} onClick={() => setDrillState({ campaignId: c.id })} />
+        ))}
+        {campaigns.length === 0 && (
+          <div style={{ fontSize: 13.5, color: COLORS.textMuted, padding: "0 14px" }}>캠페인 구조 데이터가 아직 없습니다.</div>
+        )}
+      </div>
     </div>
   );
 }
+

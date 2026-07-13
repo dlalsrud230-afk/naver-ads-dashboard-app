@@ -844,17 +844,17 @@ export default function NaverAdsDashboard() {
   const filtered = accountsWithCmp
     .filter(({ acc }) => acc.name.includes(query) || (acc.industry || "").includes(query))
     .sort((a, b) => {
-      if (sortKey === "cost") return b.cmp.current.cost - a.cmp.current.cost;
+      if (sortKey === "cost") return b.acc.spentSoFar - a.acc.spentSoFar;
       if (sortKey === "pacingGap") return Math.abs(b.acc.pacingGap) - Math.abs(a.acc.pacingGap);
       if (sortKey === "budget") return b.acc.budget - a.acc.budget;
       return a.acc.name.localeCompare(b.acc.name);
     });
 
-  const budgetedWithCmp = accountsWithCmp.filter(({ acc }) => !acc.budgetUnset && acc.budget > 0);
+  const budgetedAccounts = accounts.filter((a) => !a.budgetUnset && a.budget > 0);
   const kpis = {
-    avgPacing: budgetedWithCmp.length > 0 ? budgetedWithCmp.reduce((s, { acc, cmp }) => s + cmp.current.cost / acc.budget, 0) / budgetedWithCmp.length : null,
+    avgPacing: budgetedAccounts.length > 0 ? budgetedAccounts.reduce((s, a) => s + a.spentSoFar / a.budget, 0) / budgetedAccounts.length : null,
     dangerCount: accounts.filter((a) => a.status === "danger").length,
-    totalSpend: accountsWithCmp.reduce((s, { cmp }) => s + cmp.current.cost, 0),
+    totalSpend: accounts.reduce((s, a) => s + a.spentSoFar, 0),
   };
 
   function handleCopy(acc, cmp) {
@@ -1609,8 +1609,8 @@ const FMT_WON = '#,##0"원"';
 const FMT_CNT = (unit) => `#,##0"${unit}"`;
 const FMT_PCT2 = '0.00"%"';
 const FMT_RANK = '0.0"위"';
-const FMT_DELTA_PCT = '[Green]+0.0%;[Red]-0.0%;[Black]0.0%';
-const FMT_DELTA_ABS = (suffix) => `[Green]+0.0"${suffix}";[Red]-0.0"${suffix}";[Black]0.0"${suffix}"`;
+const FMT_DELTA_PCT = '[Blue]+0.0%;[Red]-0.0%;[Black]0.0%';
+const FMT_DELTA_ABS = (suffix) => `[Blue]+0.0"${suffix}";[Red]-0.0"${suffix}";[Black]0.0"${suffix}"`;
 
 function excelPctDelta(cur, prev) {
   if (prev === null || prev === undefined || prev === 0 || cur === null || cur === undefined) {

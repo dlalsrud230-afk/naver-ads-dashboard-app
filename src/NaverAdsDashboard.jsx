@@ -230,6 +230,7 @@ function aggregateKeywordStats(keywords) {
     cvr: clicks > 0 ? (conversions / clicks) * 100 : 0,
     roas: cost > 0 ? (convAmt / cost) * 100 : 0,
     cpa: conversions > 0 ? cost / conversions : null,
+    cpc: clicks > 0 ? cost / clicks : null,
     avgRank: rankWeight > 0 ? +(rankSum / rankWeight).toFixed(1) : null,
   };
 }
@@ -326,13 +327,14 @@ function aggregatePeriod(dailySlice) {
   const purchaseCnt = dailySlice.reduce((s, d) => s + (d.purchaseCnt || 0), 0);
   const purchaseAmt = dailySlice.reduce((s, d) => s + (d.purchaseAmt || 0), 0);
   const rankPoints = dailySlice.filter((d) => d.avgRank != null);
-  const avgRank = rankPoints.length > 0 ? rankPoints.reduce((s, d) => s + d.avgRank, 0) / rankPoints.length : null;
+  const avgRank = rankPoints.length > 0 ? +(rankPoints.reduce((s, d) => s + d.avgRank, 0) / rankPoints.length).toFixed(1) : null;
   return {
     cost, impressions, clicks, conversions, convAmt, avgRank, purchaseCnt, purchaseAmt,
     ctr: impressions > 0 ? (clicks / impressions) * 100 : 0,
     cvr: clicks > 0 ? (conversions / clicks) * 100 : 0,
     roas: cost > 0 ? (convAmt / cost) * 100 : 0,
     cpa: conversions > 0 ? cost / conversions : null,
+    cpc: clicks > 0 ? cost / clicks : null,
     purchaseCvr: clicks > 0 ? (purchaseCnt / clicks) * 100 : 0,
     purchaseRoas: cost > 0 ? (purchaseAmt / cost) * 100 : 0,
     purchaseCpa: purchaseCnt > 0 ? cost / purchaseCnt : null,
@@ -344,7 +346,11 @@ function computeComparison(daily, presetDays) {
   const n = sorted.length;
   const cur = sorted.slice(Math.max(0, n - presetDays));
   const prev = sorted.slice(Math.max(0, n - presetDays * 2), Math.max(0, n - presetDays));
-  return { current: aggregatePeriod(cur), previous: aggregatePeriod(prev), curDays: cur.length, prevDays: prev.length };
+  return {
+    current: aggregatePeriod(cur), previous: aggregatePeriod(prev), curDays: cur.length, prevDays: prev.length,
+    curStart: cur[0]?.date || null, curEnd: cur[cur.length - 1]?.date || null,
+    prevStart: prev[0]?.date || null, prevEnd: prev[prev.length - 1]?.date || null,
+  };
 }
 
 // 네이버 stats API 원본 행(dateStart 등)을 내부 daily 포맷으로 변환 (계정/캠페인/그룹/키워드 공통)
@@ -391,7 +397,9 @@ function computeComparisonByRange(daily, startDate, endDate) {
   const prev = sorted.filter((d) => d.date >= prevStartStr && d.date <= prevEndStr);
   return {
     current: aggregatePeriod(cur), previous: aggregatePeriod(prev),
-    curDays: cur.length, prevDays: prev.length, prevStart: prevStartStr, prevEnd: prevEndStr,
+    curDays: cur.length, prevDays: prev.length,
+    curStart: startDate, curEnd: endDate,
+    prevStart: prevStartStr, prevEnd: prevEndStr,
   };
 }
 
@@ -403,7 +411,15 @@ function getComparison(daily, presetDays, customRange) {
   return computeComparison(daily, presetDays);
 }
 
+function shortDate(d) {
+  if (!d) return "-";
+  const parts = d.split("-");
+  if (parts.length !== 3) return d;
+  return `${Number(parts[1])}/${Number(parts[2])}`;
+}
+
 function delta(cur, prev) {
+  if (cur === null || cur === undefined) return null;
   if (prev === null || prev === undefined || prev === 0) return null;
   return (cur - prev) / Math.abs(prev);
 }
@@ -491,9 +507,9 @@ function summarySentence(acc, cmp) {
     : `[${acc.name}] 최근 ${cmp.curDays}일 집행액 ${won(c.cost)}, 노출 ${num(c.impressions)}회, 클릭 ${num(c.clicks)}회, CTR ${c.ctr.toFixed(2)}%.`;
   if (acc.anomaly) msg += ` ${acc.anomaly.day}에 전일 대비 비용이 ${acc.anomaly.type === "spike" ? "급증" : "급감"}(${pct(Math.abs(acc.anomaly.diff))})했습니다.`;
   if (!acc.budgetUnset) {
-    msg += acc.spentSoFar > acc.budget
+    msg += c.cost > acc.budget
       ? ` 설정 예산(${won(acc.budget)}) 대비 초과 집행 중입니다.`
-      : ` 이 추세를 30일로 환산하면 약 ${won(acc.projectedMonthEnd)} 집행이 예상됩니다.`;
+      : ` 이 추세를 30일로 환산하면 약 ${won(cmp.curDays > 0 ? Math.round((c.cost / cmp.curDays) * 30) : 0)} 집행이 예상됩니다.`;
   }
   return msg;
 }
@@ -513,10 +529,7 @@ export default function NaverAdsDashboard() {
   const [purchaseData, setPurchaseData] = useState({}); // { [accountId]: { [date]: {cnt, amt} } }
   const [purchaseUploadError, setPurchaseUploadError] = useState(null);
   const [loadingReal, setLoadingReal] = useState(true);
-  const [periodPreset, setPeriodPreset] = useState("7");
-  const [customRange, setCustomRange] = useState(null); // { start, end } (YYYY-MM-DD) or null → use periodPreset
-  const [customStartDraft, setCustomStartDraft] = useState("");
-  const [customEndDraft, setCustomEndDraft] = useState("");
+  const [periodByAcc, setPeriodByAcc] = useState({}); // { [accId]: { preset: "7"|"14"|"30", customRange: {start,end}|null } }
   const [teamPasswords, setTeamPasswords] = useState({}); // { [name]: password }
   const [ownerMap, setOwnerMap] = useState({}); // { [customerId]: ownerName } (하위호환용, 실제 배정은 teamRegistry 사용)
   const [teamRegistry, setTeamRegistry] = useState([]); // [{ customerId, name, owner }]
@@ -747,7 +760,18 @@ export default function NaverAdsDashboard() {
     try { await storage.set("real_budgets", JSON.stringify(next)); } catch (e) {}
   }
 
-  const presetDays = PERIOD_PRESETS.find((p) => p.key === periodPreset).days;
+  function getAccPeriod(accId) {
+    return periodByAcc[accId] || { preset: "7", customRange: null };
+  }
+  function getAccPresetDays(accId) {
+    return PERIOD_PRESETS.find((p) => p.key === getAccPeriod(accId).preset).days;
+  }
+  function setAccPreset(accId, key) {
+    setPeriodByAcc((p) => ({ ...p, [accId]: { preset: key, customRange: null } }));
+  }
+  function setAccCustomRange(accId, range) {
+    setPeriodByAcc((p) => ({ ...p, [accId]: { preset: getAccPeriod(accId).preset, customRange: range } }));
+  }
 
   const sampleAccounts = useMemo(() => ADVERTISERS.map((cfg) => {
     const id = cfg.name.replace(/\s/g, "").toUpperCase();
@@ -812,7 +836,10 @@ export default function NaverAdsDashboard() {
   const [copiedId, setCopiedId] = useState(null);
   const [sortKey, setSortKey] = useState("cost");
 
-  const accountsWithCmp = useMemo(() => accounts.map((acc) => ({ acc, cmp: getComparison(acc.daily, presetDays, customRange) })), [accounts, presetDays, customRange]);
+  const accountsWithCmp = useMemo(() => accounts.map((acc) => {
+    const period = getAccPeriod(acc.id);
+    return { acc, cmp: getComparison(acc.daily, getAccPresetDays(acc.id), period.customRange) };
+  }), [accounts, periodByAcc]);
 
   const filtered = accountsWithCmp
     .filter(({ acc }) => acc.name.includes(query) || (acc.industry || "").includes(query))
@@ -820,16 +847,14 @@ export default function NaverAdsDashboard() {
       if (sortKey === "cost") return b.cmp.current.cost - a.cmp.current.cost;
       if (sortKey === "pacingGap") return Math.abs(b.acc.pacingGap) - Math.abs(a.acc.pacingGap);
       if (sortKey === "budget") return b.acc.budget - a.acc.budget;
-      if (sortKey === "issues") return b.acc.issues.length - a.acc.issues.length;
       return a.acc.name.localeCompare(b.acc.name);
     });
 
-  const budgetedAccounts = accounts.filter((a) => !a.budgetUnset && a.budget > 0);
+  const budgetedWithCmp = accountsWithCmp.filter(({ acc }) => !acc.budgetUnset && acc.budget > 0);
   const kpis = {
-    avgPacing: budgetedAccounts.length > 0 ? budgetedAccounts.reduce((s, a) => s + a.spentSoFar / a.budget, 0) / budgetedAccounts.length : null,
+    avgPacing: budgetedWithCmp.length > 0 ? budgetedWithCmp.reduce((s, { acc, cmp }) => s + cmp.current.cost / acc.budget, 0) / budgetedWithCmp.length : null,
     dangerCount: accounts.filter((a) => a.status === "danger").length,
-    totalIssues: accounts.reduce((s, a) => s + a.issues.length, 0),
-    totalSpend: accounts.reduce((s, a) => s + a.spentSoFar, 0),
+    totalSpend: accountsWithCmp.reduce((s, { cmp }) => s + cmp.current.cost, 0),
   };
 
   function handleCopy(acc, cmp) {
@@ -839,44 +864,134 @@ export default function NaverAdsDashboard() {
     setTimeout(() => setCopiedId(null), 1500);
   }
 
-  function handleExportExcel() {
-    const summaryRows = accountsWithCmp.map(({ acc, cmp }) => ({
-      "광고주명": acc.name, "구분": acc.isReal ? "실데이터" : "샘플",
-      "설정 예산": acc.budgetUnset ? "미설정" : acc.budget,
-      "누적 소진액": acc.spentSoFar,
-      "상태": STATUS_META[acc.status].label,
-      "이상탐지": acc.anomaly ? `${acc.anomaly.day} ${acc.anomaly.type === "spike" ? "급증" : "급감"}` : "없음",
-      "진단 이슈 수": acc.issues.length,
-    }));
-    const dailyRows = [];
-    accounts.forEach((a) => a.daily.forEach((d) => dailyRows.push({
-      "광고주명": a.name, "일자": d.day, "비용": d.cost, "노출수": d.impressions, "클릭수": d.clicks,
-      "총 전환수": d.conversions, "총 전환매출": d.convAmt, "평균노출순위": d.avgRank ?? "",
-      "구매완료 전환수": d.purchaseCnt || "", "구매완료 전환매출": d.purchaseAmt || "",
-    })));
-    const cmpRows = accountsWithCmp.map(({ acc, cmp }) => ({
-      "광고주명": acc.name, "비교 기간": `최근 ${presetDays}일`,
-      "이번 기간 비용": Math.round(cmp.current.cost), "이전 기간 비용": Math.round(cmp.previous.cost),
-      "비용 증감률(%)": delta(cmp.current.cost, cmp.previous.cost) !== null ? +(delta(cmp.current.cost, cmp.previous.cost) * 100).toFixed(1) : "",
-      "이번 기간 클릭": cmp.current.clicks, "이전 기간 클릭": cmp.previous.clicks,
-      "이번 기간 총전환": cmp.current.conversions, "이전 기간 총전환": cmp.previous.conversions,
-      "이번 기간 CTR(%)": +cmp.current.ctr.toFixed(2), "이전 기간 CTR(%)": +cmp.previous.ctr.toFixed(2),
-      "이번 기간 총ROAS(%)": +cmp.current.roas.toFixed(1), "이전 기간 총ROAS(%)": +cmp.previous.roas.toFixed(1),
-      "이번 기간 구매완료전환": acc.hasPurchaseData ? cmp.current.purchaseCnt : "",
-      "이번 기간 구매완료ROAS(%)": acc.hasPurchaseData ? +cmp.current.purchaseRoas.toFixed(1) : "",
-    }));
-    const issueRows = [];
-    accounts.forEach((a) => a.issues.forEach((i) => issueRows.push({
-      "광고주명": a.name, "심각도": i.level === "danger" ? "위험" : "주의", "범위": i.scope,
-      "대상 경로": i.path, "문제": i.issue, "조치 방안": i.action,
-    })));
+  function handleExportAccountReport(acc) {
+    const period = getAccPeriod(acc.id);
+    const presetDaysForAcc = getAccPresetDays(acc.id);
+    const cmp = getComparison(acc.daily, presetDaysForAcc, period.customRange);
+    const hasConv = acc.hasConversionTracking;
+    const today = new Date().toISOString().slice(0, 10);
+    const curLabel = `${shortDate(cmp.curStart)}~${shortDate(cmp.curEnd)}`;
+    const prevLabel = `${shortDate(cmp.prevStart)}~${shortDate(cmp.prevEnd)}`;
 
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), "계정요약");
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(cmpRows), "기간비교");
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(dailyRows), "일별상세");
-    if (issueRows.length > 0) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(issueRows), "진단리포트");
-    XLSX.writeFile(wb, `네이버광고_계정리포트_${dataMode}_${Date.now()}.xlsx`);
+
+    // ---- 1. 요약 시트 ----
+    const summaryAoa = [];
+    summaryAoa.push([`${acc.name} 네이버 검색광고 운영 리포트`]);
+    summaryAoa.push([]);
+    summaryAoa.push(["광고주명", acc.name]);
+    summaryAoa.push(["이번 기간", `${cmp.curStart || "-"} ~ ${cmp.curEnd || "-"} (${cmp.curDays}일)`]);
+    summaryAoa.push(["직전 기간", `${cmp.prevStart || "-"} ~ ${cmp.prevEnd || "-"} (${cmp.prevDays}일)`]);
+    summaryAoa.push(["작성일", today]);
+    summaryAoa.push([]);
+    const metricHeaderRow = summaryAoa.length;
+    summaryAoa.push(["지표", curLabel, prevLabel, "증감"]);
+
+    const metricRows = []; // { row, kind, curCol:1, prevCol:2, deltaCol:3, delta:{value,fmt} }
+    function pushMetric(label, curVal, prevVal, curFmt, prevFmt, deltaInfo) {
+      const r = summaryAoa.length;
+      summaryAoa.push([label, curVal, prevVal ?? "-", deltaInfo.value]);
+      metricRows.push({ r, curFmt, prevFmt, deltaInfo });
+    }
+    pushMetric("비용", cmp.current.cost, cmp.previous.cost, FMT_WON, FMT_WON, excelPctDelta(cmp.current.cost, cmp.previous.cost));
+    pushMetric("노출수", cmp.current.impressions, cmp.previous.impressions, FMT_CNT("회"), FMT_CNT("회"), excelPctDelta(cmp.current.impressions, cmp.previous.impressions));
+    pushMetric("클릭수", cmp.current.clicks, cmp.previous.clicks, FMT_CNT("회"), FMT_CNT("회"), excelPctDelta(cmp.current.clicks, cmp.previous.clicks));
+    pushMetric("CTR", +cmp.current.ctr.toFixed(2), +cmp.previous.ctr.toFixed(2), FMT_PCT2, FMT_PCT2, excelAbsDelta(cmp.current.ctr, cmp.previous.ctr, "%p"));
+    pushMetric("평균 CPC", cmp.current.cpc != null ? Math.round(cmp.current.cpc) : "-", cmp.previous.cpc != null ? Math.round(cmp.previous.cpc) : null, FMT_WON, FMT_WON, excelPctDelta(cmp.current.cpc, cmp.previous.cpc));
+    if (hasConv) {
+      pushMetric("전환수", cmp.current.conversions, cmp.previous.conversions, FMT_CNT("건"), FMT_CNT("건"), excelPctDelta(cmp.current.conversions, cmp.previous.conversions));
+      pushMetric("ROAS", +cmp.current.roas.toFixed(0), +cmp.previous.roas.toFixed(0), FMT_PCT2, FMT_PCT2, excelPctDelta(cmp.current.roas, cmp.previous.roas));
+    }
+    if (cmp.current.avgRank != null) {
+      pushMetric("평균노출순위", cmp.current.avgRank, cmp.previous.avgRank, FMT_RANK, FMT_RANK, excelAbsDelta(cmp.current.avgRank, cmp.previous.avgRank, "위"));
+    }
+
+    summaryAoa.push([]);
+    const commentRow = summaryAoa.length;
+    summaryAoa.push(["종합 코멘트"]);
+    summaryAoa.push([narrateChange(cmp.current, cmp, hasConv)]);
+
+    const wsSummary = XLSX.utils.aoa_to_sheet(summaryAoa);
+    wsSummary["!cols"] = [{ wch: 16 }, { wch: 24 }, { wch: 24 }, { wch: 14 }];
+    wsSummary["!merges"] = [
+      { s: { r: 0, c: 0 }, e: { r: 0, c: 3 } },
+      { s: { r: commentRow, c: 0 }, e: { r: commentRow, c: 3 } },
+      { s: { r: commentRow + 1, c: 0 }, e: { r: commentRow + 1, c: 3 } },
+    ];
+    metricRows.forEach(({ r, curFmt, prevFmt, deltaInfo }) => {
+      setFmt(wsSummary, r, 1, curFmt);
+      setFmt(wsSummary, r, 2, prevFmt);
+      setFmt(wsSummary, r, 3, deltaInfo.fmt);
+    });
+    XLSX.utils.book_append_sheet(wb, wsSummary, "요약");
+
+    // ---- 공용: 캠페인/그룹/키워드 표에 실제 수치 + 조건부 색상 서식 적용 ----
+    function buildComparisonSheet(rows, extraCols, opts) {
+      opts = opts || {};
+      // extraCols: 앞쪽에 붙는 이름 열들 (예: 캠페인명, 그룹수 등)
+      const header = [...extraCols, `비용(${curLabel})`, `비용(${prevLabel})`, "증감", "노출", "클릭", "CTR(%)", "평균 CPC"];
+      if (hasConv) header.push("전환");
+      header.push("평균순위");
+      if (opts.showBid) header.push("입찰가");
+      header.push("코멘트");
+      const nameColCount = extraCols.length;
+
+      const aoa = [header];
+      const fmtPlan = []; // { r, col, fmt }
+      rows.forEach(({ nameVals, cur, cmp: c, bidAmt }) => {
+        const d = excelPctDelta(cur.cost, c ? c.previous.cost : null);
+        const row = [...nameVals, cur.cost, c ? c.previous.cost : "-", d.value, cur.impressions, cur.clicks, +cur.ctr.toFixed(2), cur.cpc != null ? Math.round(cur.cpc) : "-"];
+        if (hasConv) row.push(cur.conversions);
+        row.push(cur.avgRank != null ? +Number(cur.avgRank).toFixed(1) : "-");
+        if (opts.showBid) row.push(bidAmt != null ? bidAmt : "-");
+        row.push(narrateChange(cur, c, hasConv));
+        const r = aoa.length;
+        aoa.push(row);
+        let col = nameColCount;
+        fmtPlan.push({ r, col: col, fmt: FMT_WON }); col++; // 비용
+        fmtPlan.push({ r, col: col, fmt: FMT_WON }); col++; // 직전비용
+        fmtPlan.push({ r, col: col, fmt: d.fmt }); col++;    // 증감
+        fmtPlan.push({ r, col: col, fmt: FMT_CNT("회") }); col++; // 노출
+        fmtPlan.push({ r, col: col, fmt: FMT_CNT("회") }); col++; // 클릭
+        fmtPlan.push({ r, col: col, fmt: FMT_PCT2 }); col++; // CTR
+        fmtPlan.push({ r, col: col, fmt: FMT_WON }); col++; // 평균 CPC
+        if (hasConv) { fmtPlan.push({ r, col: col, fmt: FMT_CNT("건") }); col++; }
+        fmtPlan.push({ r, col: col, fmt: FMT_RANK }); col++; // 평균순위
+        if (opts.showBid) { fmtPlan.push({ r, col: col, fmt: FMT_WON }); col++; } // 입찰가
+      });
+
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      fmtPlan.forEach(({ r, col, fmt }) => setFmt(ws, r, col, fmt));
+      return ws;
+    }
+
+    // ---- 2. 캠페인별 비교 ----
+    const campRows = buildCampaignRows(acc, presetDaysForAcc, period.customRange).map(({ name, groupCount, cur, cmp: c }) => ({
+      nameVals: [name, groupCount], cur, cmp: c,
+    }));
+    const wsCamp = buildComparisonSheet(campRows, ["캠페인명", "그룹수"]);
+    wsCamp["!cols"] = [{ wch: 24 }, { wch: 8 }, { wch: 15 }, { wch: 15 }, { wch: 10 }, { wch: 11 }, { wch: 9 }, { wch: 8 }, { wch: 12 }, ...(hasConv ? [{ wch: 8 }] : []), { wch: 10 }, { wch: 55 }];
+    XLSX.utils.book_append_sheet(wb, wsCamp, "캠페인별 비교");
+
+    // ---- 3. 그룹별 비교 ----
+    const grpRows = buildGroupRows(acc, presetDaysForAcc, period.customRange).map(({ campaign, name, cur, cmp: c }) => ({
+      nameVals: [campaign, name], cur, cmp: c,
+    }));
+    const wsGrp = buildComparisonSheet(grpRows, ["소속 캠페인", "그룹명"]);
+    wsGrp["!cols"] = [{ wch: 22 }, { wch: 22 }, { wch: 15 }, { wch: 15 }, { wch: 10 }, { wch: 11 }, { wch: 9 }, { wch: 8 }, { wch: 12 }, ...(hasConv ? [{ wch: 8 }] : []), { wch: 10 }, { wch: 55 }];
+    XLSX.utils.book_append_sheet(wb, wsGrp, "그룹별 비교");
+
+    // ---- 4. 주요 키워드 (비용/전환 상위, 기간 비교 가능한 것만) ----
+    const kwRowsData = buildKeywordRows(acc, presetDaysForAcc, period.customRange).map(({ campaign, group, keyword, matchType, bidAmt, cur, cmp: c }) => ({
+      nameVals: [campaign, group, keyword, matchType || "-"], cur, cmp: c, bidAmt,
+    }));
+    if (kwRowsData.length > 0) {
+      const wsKw = buildComparisonSheet(kwRowsData, ["소속 캠페인", "소속 그룹", "키워드", "매치타입"], { showBid: true });
+      wsKw["!cols"] = [{ wch: 20 }, { wch: 20 }, { wch: 20 }, { wch: 10 }, { wch: 15 }, { wch: 15 }, { wch: 10 }, { wch: 11 }, { wch: 9 }, { wch: 8 }, { wch: 12 }, ...(hasConv ? [{ wch: 8 }] : []), { wch: 10 }, { wch: 12 }, { wch: 44 }];
+      XLSX.utils.book_append_sheet(wb, wsKw, "주요 키워드");
+    }
+
+    XLSX.writeFile(wb, `${acc.name}_네이버광고리포트_${cmp.curEnd || today}.xlsx`, { cellStyles: true });
   }
 
   return (
@@ -963,10 +1078,6 @@ export default function NaverAdsDashboard() {
                 display: "flex", alignItems: "center", gap: 8, background: COLORS.surface, color: COLORS.textPrimary,
                 border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "10px 16px", fontSize: 14, fontWeight: 500, cursor: "pointer",
               }}><Upload size={16} /> structure.json 불러오기</button>
-              <button onClick={handleExportExcel} style={{
-                display: "flex", alignItems: "center", gap: 8, background: COLORS.textPrimary, color: "#fff",
-                border: "none", borderRadius: 8, padding: "10px 16px", fontSize: 14, fontWeight: 500, cursor: "pointer",
-              }}><Download size={16} /> 엑셀로 다운로드</button>
             </div>
           </div>
 
@@ -1034,28 +1145,6 @@ export default function NaverAdsDashboard() {
               color: dataMode === "real" ? COLORS.accent : (rawRealAccounts ? COLORS.textSecondary : COLORS.textMuted),
               cursor: rawRealAccounts ? "pointer" : "not-allowed",
             }}><Activity size={13} /> 실제 연동 데이터 {rawRealAccounts ? `(${rawRealAccounts.length})` : "(업로드 필요)"}</button>
-
-            <div style={{ width: 1, background: COLORS.border, margin: "0 4px" }} />
-
-            {PERIOD_PRESETS.map((p) => (
-              <button key={p.key} onClick={() => { setPeriodPreset(p.key); setCustomRange(null); }} style={{
-                fontSize: 13, fontWeight: 600, padding: "7px 14px", borderRadius: 999,
-                border: `1px solid ${!customRange && periodPreset === p.key ? COLORS.purple : COLORS.border}`,
-                background: !customRange && periodPreset === p.key ? COLORS.purpleSoft : COLORS.surface,
-                color: !customRange && periodPreset === p.key ? COLORS.purple : COLORS.textSecondary, cursor: "pointer",
-              }}>{p.label} 비교</button>
-            ))}
-
-            <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 10px", borderRadius: 999, border: `1px solid ${customRange ? COLORS.purple : COLORS.border}`, background: customRange ? COLORS.purpleSoft : COLORS.surface }}>
-              <input type="date" value={customStartDraft} onChange={(e) => setCustomStartDraft(e.target.value)}
-                style={{ border: "none", background: "transparent", fontSize: 12.5, width: 124, padding: 0, color: customRange ? COLORS.purple : COLORS.textSecondary }} />
-              <span style={{ fontSize: 12, color: COLORS.textMuted }}>~</span>
-              <input type="date" value={customEndDraft} onChange={(e) => setCustomEndDraft(e.target.value)}
-                style={{ border: "none", background: "transparent", fontSize: 12.5, width: 124, padding: 0, color: customRange ? COLORS.purple : COLORS.textSecondary }} />
-              <button onClick={() => { if (customStartDraft && customEndDraft) setCustomRange({ start: customStartDraft, end: customEndDraft }); }} style={{
-                fontSize: 12.5, fontWeight: 600, color: COLORS.purple, background: "none", border: "none", cursor: "pointer", padding: "0 2px",
-              }}>기간 적용</button>
-            </div>
           </div>
         </div>
       </div>
@@ -1168,7 +1257,6 @@ export default function NaverAdsDashboard() {
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14, marginBottom: 22 }}>
           <KpiCard label="평균 예산 소진율" value={kpis.avgPacing === null ? "예산 미설정" : pct(kpis.avgPacing)} tone={kpis.avgPacing !== null && kpis.avgPacing > 0.85 ? "warn" : "safe"} />
           <KpiCard label="위험 계정" value={`${kpis.dangerCount}건`} tone={kpis.dangerCount > 0 ? "danger" : "safe"} />
-          <KpiCard label="전체 진단 이슈" value={`${kpis.totalIssues}건`} tone={kpis.totalIssues > 0 ? "warn" : "safe"} />
           <KpiCard label="누적 집행액 (전체)" value={won(kpis.totalSpend)} tone="neutral" />
         </div>
 
@@ -1182,7 +1270,6 @@ export default function NaverAdsDashboard() {
             style={{ border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "8px 12px", fontSize: 14, background: COLORS.surface }}>
             <option value="cost">소진 비용 큰 순</option>
             <option value="pacingGap">페이싱 이상 순</option>
-            <option value="issues">진단 이슈 많은 순</option>
             <option value="budget">예산 큰 순</option>
             <option value="name">이름순</option>
           </select>
@@ -1197,8 +1284,8 @@ export default function NaverAdsDashboard() {
           {filtered.map(({ acc, cmp }) => {
             const meta = STATUS_META[acc.status];
             const isOpen = expandedId === acc.id;
-            const pacingRatioNow = acc.budgetUnset ? 0 : acc.spentSoFar / acc.budget;
-            const dangerIssues = acc.issues.filter((i) => i.level === "danger").length;
+            const periodSpend = cmp.current.cost;
+            const pacingRatioNow = acc.budgetUnset ? 0 : periodSpend / acc.budget;
 
             return (
               <div key={acc.id} style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 12, overflow: "hidden" }}>
@@ -1212,7 +1299,7 @@ export default function NaverAdsDashboard() {
                   <div style={{ minWidth: 170 }} className="font-mono" onClick={(e) => e.stopPropagation()}>
                     {acc.isReal ? (
                       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <span style={{ fontSize: 13, color: COLORS.textSecondary }}>{won(acc.spentSoFar)} /</span>
+                        <span style={{ fontSize: 13, color: COLORS.textSecondary }}>{won(periodSpend)} /</span>
                         <Pencil size={11} color={COLORS.textMuted} />
                         <input type="number" placeholder="목표예산" defaultValue={acc.budgetUnset ? "" : acc.budget}
                           onBlur={(e) => updateBudget(acc.customerId, Number(e.target.value) || 0)}
@@ -1220,7 +1307,7 @@ export default function NaverAdsDashboard() {
                       </div>
                     ) : (
                       <>
-                        <div style={{ fontSize: 13, color: COLORS.textSecondary }}>{won(acc.spentSoFar)} <span style={{ color: COLORS.textMuted }}>/ {won(acc.budget)}</span></div>
+                        <div style={{ fontSize: 13, color: COLORS.textSecondary }}>{won(periodSpend)} <span style={{ color: COLORS.textMuted }}>/ {won(acc.budget)}</span></div>
                         <div style={{ fontSize: 11.5, color: acc.pacingGap > 0 ? COLORS.danger : COLORS.textMuted }}>진행 대비 {acc.pacingGap > 0 ? "+" : ""}{pct(acc.pacingGap)}</div>
                       </>
                     )}
@@ -1229,11 +1316,6 @@ export default function NaverAdsDashboard() {
                     <Sparkline data={acc.daily.slice(-14)} anomalyDay={acc.anomaly?.day} />
                     {acc.anomaly && (acc.anomaly.type === "spike" ? <TrendingUp size={16} color={COLORS.danger} /> : <TrendingDown size={16} color={COLORS.danger} />)}
                   </div>
-                  {acc.issues.length > 0 && (
-                    <span style={{ display: "flex", alignItems: "center", gap: 5, background: COLORS.accentSoft, color: COLORS.accent, borderRadius: 999, padding: "4px 10px", fontSize: 12, fontWeight: 600 }}>
-                      <Wrench size={12} /> 이슈 {acc.issues.length}건{dangerIssues > 0 ? ` (위험 ${dangerIssues})` : ""}
-                    </span>
-                  )}
                   <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 12 }}>
                     <span style={{ display: "flex", alignItems: "center", gap: 6, background: meta.soft, color: meta.color, borderRadius: 999, padding: "5px 12px", fontSize: 12.5, fontWeight: 600 }}>
                       <meta.Icon size={13} /> {meta.label}
@@ -1244,6 +1326,14 @@ export default function NaverAdsDashboard() {
 
                 {isOpen && (
                   <div style={{ borderTop: `1px solid ${COLORS.border}`, padding: "18px", background: "#FBFCFE" }}>
+                    <div style={{ marginBottom: 16, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+                      <PeriodPicker preset={getAccPeriod(acc.id).preset} customRange={getAccPeriod(acc.id).customRange}
+                        onChangePreset={(key) => setAccPreset(acc.id, key)} onApplyCustomRange={(range) => setAccCustomRange(acc.id, range)} compact />
+                      <button onClick={(e) => { e.stopPropagation(); handleExportAccountReport(acc); }} style={{
+                        display: "flex", alignItems: "center", gap: 6, background: COLORS.textPrimary, color: "#fff",
+                        border: "none", borderRadius: 8, padding: "8px 14px", fontSize: 13, fontWeight: 600, cursor: "pointer", whiteSpace: "nowrap",
+                      }}><Download size={14} /> 이 계정 리포트 다운로드</button>
+                    </div>
                     <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: 20, alignItems: "start" }}>
                       <div>
                         <div style={{ fontSize: 12.5, color: COLORS.textMuted, marginBottom: 8, fontWeight: 500 }}>일별 집행 추이 (최근 {Math.min(30, acc.daily.length)}일)</div>
@@ -1286,7 +1376,7 @@ export default function NaverAdsDashboard() {
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                           <Signal size={15} color={COLORS.textSecondary} />
-                          <span style={{ fontSize: 12.5, color: COLORS.textMuted, fontWeight: 500 }}>기간 비교 — 최근 {cmp.curDays}일 vs 이전 {cmp.prevDays}일</span>
+                          <span style={{ fontSize: 12.5, color: COLORS.textMuted, fontWeight: 500 }}>기간 비교 — {shortDate(cmp.curStart)}~{shortDate(cmp.curEnd)} vs {shortDate(cmp.prevStart)}~{shortDate(cmp.prevEnd)}</span>
                         </div>
                         <button onClick={(e) => { e.stopPropagation(); openPurchaseUpload(acc.id); }} style={{
                           display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 500,
@@ -1304,6 +1394,7 @@ export default function NaverAdsDashboard() {
                         <CompareCard label="노출" cur={num(cmp.current.impressions) + "회"} d={delta(cmp.current.impressions, cmp.previous.impressions)} />
                         <CompareCard label="클릭" cur={num(cmp.current.clicks) + "회"} d={delta(cmp.current.clicks, cmp.previous.clicks)} />
                         <CompareCard label="CTR" cur={cmp.current.ctr.toFixed(2) + "%"} d={delta(cmp.current.ctr, cmp.previous.ctr)} />
+                        <CompareCard label="평균 CPC" cur={cmp.current.cpc != null ? won(Math.round(cmp.current.cpc)) : "—"} d={delta(cmp.current.cpc, cmp.previous.cpc)} higherBetter={false} />
                         {acc.hasConversionTracking && (
                           <>
                             <CompareCard label="총 전환수" cur={num(cmp.current.conversions) + "건"} d={delta(cmp.current.conversions, cmp.previous.conversions)} />
@@ -1351,7 +1442,9 @@ export default function NaverAdsDashboard() {
                     <div style={{ marginTop: 22 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 10 }}>
                         <ListTree size={15} color={COLORS.textSecondary} />
-                        <span style={{ fontSize: 12.5, color: COLORS.textMuted, fontWeight: 500 }}>기간 비교 리포트 — 캠페인 → 그룹 → 키워드</span>
+                        <span style={{ fontSize: 12.5, color: COLORS.textMuted, fontWeight: 500 }}>
+                          기간 비교 리포트 — 캠페인 → 그룹 → 키워드 ({shortDate(cmp.curStart)}~{shortDate(cmp.curEnd)} vs {shortDate(cmp.prevStart)}~{shortDate(cmp.prevEnd)})
+                        </span>
                       </div>
                       {!acc.hasStructure ? (
                         <div style={{ fontSize: 13.5, color: COLORS.textMuted, padding: "10px 2px" }}>
@@ -1362,8 +1455,8 @@ export default function NaverAdsDashboard() {
                       ) : (
                         <ComparisonExplorer
                           acc={acc}
-                          presetDays={presetDays}
-                          customRange={customRange}
+                          presetDays={getAccPresetDays(acc.id)}
+                          customRange={getAccPeriod(acc.id).customRange}
                           drillState={drill[acc.id] || {}}
                           setDrillState={(next) => setDrill((p) => ({ ...p, [acc.id]: next }))}
                         />
@@ -1391,6 +1484,94 @@ function CompareCard({ label, cur, d, higherBetter = true }) {
       <div style={{ marginTop: 3 }}><DeltaTag d={d} higherBetter={higherBetter} /></div>
     </div>
   );
+}
+
+function PeriodPicker({ preset, customRange, onChangePreset, onApplyCustomRange, compact }) {
+  const [startDraft, setStartDraft] = useState(customRange?.start || "");
+  const [endDraft, setEndDraft] = useState(customRange?.end || "");
+  return (
+    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }} onClick={(e) => e.stopPropagation()}>
+      {!compact && <span style={{ fontSize: 12.5, color: COLORS.textMuted, marginRight: 2 }}>비교 기간</span>}
+      {PERIOD_PRESETS.map((p) => (
+        <button key={p.key} onClick={() => onChangePreset(p.key)} style={{
+          fontSize: 13, fontWeight: 600, padding: "7px 14px", borderRadius: 999,
+          border: `1px solid ${!customRange && preset === p.key ? COLORS.purple : COLORS.border}`,
+          background: !customRange && preset === p.key ? COLORS.purpleSoft : COLORS.surface,
+          color: !customRange && preset === p.key ? COLORS.purple : COLORS.textSecondary, cursor: "pointer",
+        }}>{p.label} 비교</button>
+      ))}
+      <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 10px", borderRadius: 999, border: `1px solid ${customRange ? COLORS.purple : COLORS.border}`, background: customRange ? COLORS.purpleSoft : COLORS.surface }}>
+        <input type="date" value={startDraft} onChange={(e) => setStartDraft(e.target.value)}
+          style={{ border: "none", background: "transparent", fontSize: 12.5, width: 124, padding: 0, color: customRange ? COLORS.purple : COLORS.textSecondary }} />
+        <span style={{ fontSize: 12, color: COLORS.textMuted }}>~</span>
+        <input type="date" value={endDraft} onChange={(e) => setEndDraft(e.target.value)}
+          style={{ border: "none", background: "transparent", fontSize: 12.5, width: 124, padding: 0, color: customRange ? COLORS.purple : COLORS.textSecondary }} />
+        <button onClick={() => { if (startDraft && endDraft) onApplyCustomRange({ start: startDraft, end: endDraft }); }} style={{
+          fontSize: 12.5, fontWeight: 600, color: COLORS.purple, background: "none", border: "none", cursor: "pointer", padding: "0 2px",
+        }}>기간 적용</button>
+      </div>
+    </div>
+  );
+}
+
+// raw daily rows(구조 데이터의 dateStart 기반)에 대해 프리셋/커스텀 기간 비교를 계산 (그룹/키워드/캠페인 공통)
+function cmpFromRawDaily(rawRows, presetDays, customRange) {
+  const rows = dailyRowsFromRaw(rawRows);
+  if (rows.length === 0) return null;
+  return customRange && customRange.start && customRange.end
+    ? computeComparisonByRange(rows, customRange.start, customRange.end)
+    : computeComparison(rows, presetDays);
+}
+
+// 캠페인/그룹/키워드별 "이번 기간 vs 직전 기간" 비교 행 목록 (화면과 엑셀 리포트가 공유)
+function buildCampaignRows(acc, presetDays, customRange) {
+  return (acc.structureCampaigns || []).map((c) => {
+    const rawCampDaily = acc.campaignDaily ? acc.campaignDaily[c.id] : null;
+    const cmp = rawCampDaily && rawCampDaily.length > 0
+      ? (customRange && customRange.start && customRange.end
+          ? computeComparisonByRange(rawCampDaily, customRange.start, customRange.end)
+          : computeComparison(rawCampDaily, presetDays))
+      : null;
+    const cur = cmp ? cmp.current : aggregateKeywordStats(groupAllKeywords(c));
+    return { name: c.name, groupCount: c.groups?.length || 0, cur, cmp };
+  }).sort((a, b) => b.cur.cost - a.cur.cost);
+}
+
+function buildGroupRows(acc, presetDays, customRange) {
+  const rows = [];
+  (acc.structureCampaigns || []).forEach((c) => {
+    (c.groups || []).forEach((g) => {
+      const agg = aggregateKeywordStats(g.keywords);
+      const cmp = cmpFromRawDaily(g.daily, presetDays, customRange);
+      const cur = cmp ? cmp.current : agg;
+      if (cur.cost > 0 || (g.keywords && g.keywords.length > 0)) {
+        rows.push({ campaign: c.name, name: g.name, cur, cmp });
+      }
+    });
+  });
+  return rows.sort((a, b) => b.cur.cost - a.cur.cost);
+}
+
+function buildKeywordRows(acc, presetDays, customRange) {
+  const rows = [];
+  (acc.structureCampaigns || []).forEach((c) => {
+    (c.groups || []).forEach((g) => {
+      (g.keywords || []).forEach((kw) => {
+        if (!kw.daily) return; // 비용/전환 상위라 기간 비교가 가능한 키워드만
+        const s = kw.stats || {};
+        const impressions = s.impCnt || 0, clicks = s.clkCnt || 0;
+        const cur = {
+          cost: s.salesAmt || 0, impressions, clicks,
+          ctr: impressions > 0 ? (clicks / impressions) * 100 : 0,
+          cpc: clicks > 0 ? (s.salesAmt || 0) / clicks : null,
+          conversions: s.ccnt || 0, avgRank: s.avgRnk != null ? +Number(s.avgRnk).toFixed(1) : null,
+        };
+        const cmp = cmpFromRawDaily(kw.daily, presetDays, customRange);
+        rows.push({ campaign: c.name, group: g.name, keyword: kw.keyword, matchType: kw.matchType, bidAmt: kw.bidAmt, cur, cmp });
+      });
+    });
+  });
+  return rows.sort((a, b) => b.cur.cost - a.cur.cost);
 }
 
 function KpiCard({ label, value, tone }) {
@@ -1423,7 +1604,33 @@ function Breadcrumb({ items }) {
 }
 
 // 지표 하나의 증감률 텍스트 + 색상
+// Excel 셀서식(numFmt)만으로 색상까지 입히는 헬퍼 — 커뮤니티판 xlsx에서도 항상 지원되는 기능
+const FMT_WON = '#,##0"원"';
+const FMT_CNT = (unit) => `#,##0"${unit}"`;
+const FMT_PCT2 = '0.00"%"';
+const FMT_RANK = '0.0"위"';
+const FMT_DELTA_PCT = '[Green]+0.0%;[Red]-0.0%;[Black]0.0%';
+const FMT_DELTA_ABS = (suffix) => `[Green]+0.0"${suffix}";[Red]-0.0"${suffix}";[Black]0.0"${suffix}"`;
+
+function excelPctDelta(cur, prev) {
+  if (prev === null || prev === undefined || prev === 0 || cur === null || cur === undefined) {
+    return { value: (cur === 0 || cur == null) ? "—" : "신규", fmt: null };
+  }
+  return { value: (cur - prev) / Math.abs(prev), fmt: FMT_DELTA_PCT };
+}
+function excelAbsDelta(cur, prev, suffix) {
+  if (prev === null || prev === undefined || cur === null || cur === undefined) return { value: "—", fmt: null };
+  return { value: cur - prev, fmt: FMT_DELTA_ABS(suffix) };
+}
+function setFmt(ws, r, c, fmt) {
+  const addr = XLSX.utils.encode_cell({ r, c });
+  if (ws[addr] && fmt) ws[addr].z = fmt;
+}
+// 참고: 헤더 배경색/굵게 같은 cell.s 스타일은 무료판 xlsx 라이브러리가 저장 시 그대로 버려서(검증 완료)
+// 여기서는 시도하지 않아요. 색상 표현은 위 FMT_* 조건부 숫자서식(numFmt)만으로 처리합니다 — 이건 실제로 저장돼요.
+
 function deltaCell(cur, prev) {
+  if (cur === null || cur === undefined) return { text: "—", color: COLORS.textMuted };
   if (prev === null || prev === undefined || prev === 0) {
     if (cur === 0 || cur == null) return { text: "—", color: COLORS.textMuted };
     return { text: "신규", color: COLORS.textMuted };
@@ -1441,6 +1648,43 @@ function deltaCellAbs(cur, prev, unit) {
   return { text: `${sign}${diff.toFixed(1)}${unit}`, color };
 }
 
+// 지표 변화를 글로 풀어 설명하는 한 줄 안내 문구 (추천/조언이 아니라 무슨 일이 있었는지 서술만 함)
+function narrateChange(cur, cmp, hasConv) {
+  if (!cmp) return "직전 기간과 비교할 데이터가 없어요 (최근 30일 누적 기준 수치예요).";
+  const prev = cmp.previous;
+  const bits = [];
+
+  function pctPhrase(curV, prevV, label) {
+    if (prevV === null || prevV === undefined || prevV === 0 || curV === null || curV === undefined) return null;
+    const p = ((curV - prevV) / Math.abs(prevV)) * 100;
+    if (Math.abs(p) < 0.5) return `${label} 큰 변화 없음`;
+    return `${label} ${Math.abs(p).toFixed(1)}% ${p > 0 ? "증가" : "감소"}`;
+  }
+
+  const costPhrase = pctPhrase(cur.cost, prev.cost, "비용은");
+  if (costPhrase) bits.push(costPhrase);
+  const impPhrase = pctPhrase(cur.impressions, prev.impressions, "노출은");
+  if (impPhrase) bits.push(impPhrase);
+  const clickPhrase = pctPhrase(cur.clicks, prev.clicks, "클릭은");
+  if (clickPhrase) bits.push(clickPhrase);
+
+  if (prev.ctr !== null && prev.ctr !== undefined) {
+    const diff = cur.ctr - prev.ctr;
+    if (Math.abs(diff) >= 0.05) bits.push(`CTR은 ${Math.abs(diff).toFixed(1)}%p ${diff > 0 ? "상승" : "하락"}`);
+  }
+  if (hasConv) {
+    const convPhrase = pctPhrase(cur.conversions, prev.conversions, "전환은");
+    if (convPhrase) bits.push(convPhrase);
+  }
+  if (cur.avgRank != null && prev.avgRank != null) {
+    const diff = cur.avgRank - prev.avgRank;
+    if (Math.abs(diff) >= 0.1) bits.push(`평균순위는 ${Math.abs(diff).toFixed(1)}위 ${diff < 0 ? "상승" : "하락"}`);
+  }
+
+  if (bits.length === 0) return "직전 기간과 비교해 뚜렷한 변화가 없어요.";
+  return bits.map((b, i) => (i === bits.length - 1 ? `${b}했어요.` : `${b}했고, `)).join("");
+}
+
 // 기간 비교 리포트: 캠페인 → 그룹 → 키워드 3단 드릴다운 (추천/목표 없이 순수 비교 데이터만 표시)
 function ComparisonExplorer({ acc, presetDays, customRange, drillState, setDrillState }) {
   const campaigns = acc.structureCampaigns || [];
@@ -1451,16 +1695,12 @@ function ComparisonExplorer({ acc, presetDays, customRange, drillState, setDrill
   const hasConv = acc.hasConversionTracking;
 
   function cmpFromDailyRows(rawRows) {
-    const rows = dailyRowsFromRaw(rawRows);
-    if (rows.length === 0) return null;
-    return customRange && customRange.start && customRange.end
-      ? computeComparisonByRange(rows, customRange.start, customRange.end)
-      : computeComparison(rows, presetDays);
+    return cmpFromRawDaily(rawRows, presetDays, customRange);
   }
 
   const gridTemplate = hasConv
-    ? "minmax(180px,2fr) 110px 100px 75px 65px 75px 85px"
-    : "minmax(180px,2fr) 110px 100px 75px 65px 85px";
+    ? "minmax(180px,2fr) 110px 100px 75px 65px 85px 75px 85px"
+    : "minmax(180px,2fr) 110px 100px 75px 65px 85px 85px";
 
   function HeaderRow() {
     return (
@@ -1470,6 +1710,7 @@ function ComparisonExplorer({ acc, presetDays, customRange, drillState, setDrill
         <span style={{ textAlign: "right" }}>노출</span>
         <span style={{ textAlign: "right" }}>클릭</span>
         <span style={{ textAlign: "right" }}>CTR</span>
+        <span style={{ textAlign: "right" }}>평균 CPC</span>
         {hasConv && <span style={{ textAlign: "right" }}>전환</span>}
         <span style={{ textAlign: "right" }}>평균순위</span>
       </div>
@@ -1484,6 +1725,7 @@ function ComparisonExplorer({ acc, presetDays, customRange, drillState, setDrill
           impressions: deltaCell(cur.impressions, cmp.previous.impressions),
           clicks: deltaCell(cur.clicks, cmp.previous.clicks),
           ctr: deltaCellAbs(cur.ctr, cmp.previous.ctr, "%p"),
+          cpc: deltaCell(cur.cpc, cmp.previous.cpc),
           conversions: deltaCell(cur.conversions, cmp.previous.conversions),
           avgRank: cur.avgRank != null && cmp.previous.avgRank != null ? deltaCellAbs(cur.avgRank, cmp.previous.avgRank, "위") : null,
         }
@@ -1499,8 +1741,9 @@ function ComparisonExplorer({ acc, presetDays, customRange, drillState, setDrill
           <span style={{ textAlign: "right" }}>{num(cur.impressions)}</span>
           <span style={{ textAlign: "right" }}>{num(cur.clicks)}</span>
           <span style={{ textAlign: "right" }}>{cur.ctr.toFixed(2)}%</span>
+          <span style={{ textAlign: "right" }}>{cur.cpc != null ? won(Math.round(cur.cpc)) : "—"}</span>
           {hasConv && <span style={{ textAlign: "right" }}>{num(cur.conversions)}</span>}
-          <span style={{ textAlign: "right" }}>{cur.avgRank != null ? `${cur.avgRank}위` : "—"}</span>
+          <span style={{ textAlign: "right" }}>{cur.avgRank != null ? `${Number(cur.avgRank).toFixed(1)}위` : "—"}</span>
         </div>
         <div style={{ display: "grid", gridTemplateColumns: gridTemplate, gap: 6, marginTop: 2, fontSize: 11 }}>
           <span></span>
@@ -1510,12 +1753,17 @@ function ComparisonExplorer({ acc, presetDays, customRange, drillState, setDrill
               <span style={{ textAlign: "right", color: d.impressions.color }}>{d.impressions.text}</span>
               <span style={{ textAlign: "right", color: d.clicks.color }}>{d.clicks.text}</span>
               <span style={{ textAlign: "right", color: d.ctr.color }}>{d.ctr.text}</span>
+              <span style={{ textAlign: "right", color: d.cpc.color }}>{d.cpc.text}</span>
               {hasConv && <span style={{ textAlign: "right", color: d.conversions.color }}>{d.conversions.text}</span>}
               <span style={{ textAlign: "right", color: d.avgRank ? d.avgRank.color : COLORS.textMuted }}>{d.avgRank ? d.avgRank.text : "—"}</span>
             </>
           ) : (
             <span style={{ gridColumn: `2 / -1`, textAlign: "right", color: COLORS.textMuted }}>직전 기간 비교 데이터 없음 (최근 30일 누적 기준)</span>
           )}
+        </div>
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 5, marginTop: 6, fontSize: 12, color: COLORS.textSecondary }}>
+          <Info size={12} style={{ marginTop: 1.5, flexShrink: 0, color: COLORS.textMuted }} />
+          <span>{narrateChange(cur, cmp, hasConv)}</span>
         </div>
       </div>
     );
@@ -1539,12 +1787,16 @@ function ComparisonExplorer({ acc, presetDays, customRange, drillState, setDrill
             const cur = {
               cost: s.salesAmt || 0, impressions, clicks,
               ctr: impressions > 0 ? (clicks / impressions) * 100 : 0,
-              conversions: s.ccnt || 0, avgRank: s.avgRnk != null ? s.avgRnk : null,
+              cpc: clicks > 0 ? (s.salesAmt || 0) / clicks : null,
+              conversions: s.ccnt || 0, avgRank: s.avgRnk != null ? +Number(s.avgRnk).toFixed(1) : null,
             };
             const cmp = kw.daily ? cmpFromDailyRows(kw.daily) : null;
+            const subParts = [];
+            if (kw.matchType) subParts.push(`(${kw.matchType})`);
+            if (kw.bidAmt != null) subParts.push(`입찰가 ${won(kw.bidAmt)}`);
             return (
               <CompareRow key={kw.nccKeywordId || kw.keyword}
-                name={kw.keyword} sub={kw.matchType ? `(${kw.matchType})` : ""}
+                name={kw.keyword} sub={subParts.join(" · ")}
                 cur={cur} cmp={cmp} />
             );
           })}
